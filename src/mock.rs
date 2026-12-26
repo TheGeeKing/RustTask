@@ -376,6 +376,7 @@ fn reading(cpu: f32) -> Reading {
                 bus: "NVMe",
                 size: 931 * GB,
                 system: true,
+                watts: Some([0.5, 7.5]),
                 active: 18.0,
                 read: 9.4e6,
                 written: 17.2e6,
@@ -411,6 +412,7 @@ fn reading(cpu: f32) -> Reading {
             standby: 11 * GB,
             free: 6 * GB,
         }),
+        ..Reading::default()
     }
 }
 
