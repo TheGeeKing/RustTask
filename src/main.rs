@@ -23,7 +23,17 @@ use windows_sys::Win32::{
 };
 use workers::*;
 
-const CLASS: &str = "SnapTaskWindow";
+// A debug build runs beside an installed copy instead of handing over to it.
+const CLASS: &str = if cfg!(debug_assertions) {
+    "SnapTaskWindowDev"
+} else {
+    "SnapTaskWindow"
+};
+const INSTANCE: &str = if cfg!(debug_assertions) {
+    "SnapTaskSingleInstanceDev"
+} else {
+    "SnapTaskSingleInstance"
+};
 const PERFORMANCE_CLASS: &str = "SnapTaskPerformance";
 const WM_TRAY: u32 = WM_APP + 10;
 /// Sent by a second launch: show the window that already runs.
@@ -1367,7 +1377,7 @@ fn age_ms() -> f64 {
 fn reveal_running_copy(hidden: bool) -> bool {
     // SAFETY: NUL-terminated names; the mutex is meant to live until the process ends.
     unsafe {
-        CreateMutexW(ptr::null(), 0, wide("SnapTaskSingleInstance").as_ptr());
+        CreateMutexW(ptr::null(), 0, wide(INSTANCE).as_ptr());
         if GetLastError() != ERROR_ALREADY_EXISTS {
             return false;
         }
