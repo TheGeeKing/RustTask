@@ -1,8 +1,8 @@
 //! What the window shows, independent of how it is drawn.
-use crate::workers::*;
-use snaptask::{gpu::GpuLoad, model::*, sys::*};
+use crate::{perf::*, workers::*};
+use snaptask::{control::*, gpu::*, hardware::*, model::*, settings::Setting, sys::*};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     mem,
     time::{Duration, Instant},
 };
@@ -12,15 +12,17 @@ pub enum Tab {
     Processes,
     Performance,
     Startup,
+    Users,
     Details,
     Services,
 }
 
 impl Tab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Processes,
         Self::Performance,
         Self::Startup,
+        Self::Users,
         Self::Details,
         Self::Services,
     ];
@@ -30,6 +32,7 @@ impl Tab {
             Self::Processes => "Processes",
             Self::Performance => "Performance",
             Self::Startup => "Startup",
+            Self::Users => "Users",
             Self::Details => "Details",
             Self::Services => "Services",
         }
@@ -37,6 +40,11 @@ impl Tab {
 
     pub fn has_processes(self) -> bool {
         matches!(self, Self::Processes | Self::Details)
+    }
+
+    /// Whether the header shows the whole machine's figures.
+    pub fn has_totals(self) -> bool {
+        matches!(self, Self::Processes | Self::Users)
     }
 
     pub fn columns(self) -> &'static [ColumnSpec] {
@@ -49,28 +57,44 @@ impl Tab {
             }
         }
         const fn text(title: &'static str, width: i32) -> ColumnSpec {
+            about(title, width, Column::Name)
+        }
+        const fn about(title: &'static str, width: i32, metric: Column) -> ColumnSpec {
             ColumnSpec {
                 title,
                 width,
                 right: false,
-                metric: Column::Name,
+                metric,
             }
         }
         const PROCESSES: &[ColumnSpec] = &[
             text("Name", 0),
+            about("Status", 104, Column::Status),
+            figure("CPU", 72, Column::Cpu),
+            figure("Memory", 88, Column::Memory),
+            figure("I/O", 92, Column::Io),
+            figure("GPU", 72, Column::Gpu),
+            about("GPU engine", 118, Column::Engine),
+        ];
+        const USERS: &[ColumnSpec] = &[
+            text("User", 0),
+            text("Status", 110),
             figure("CPU", 84, Column::Cpu),
             figure("Memory", 92, Column::Memory),
             figure("I/O", 98, Column::Io),
             figure("GPU", 84, Column::Gpu),
         ];
         const DETAILS: &[ColumnSpec] = &[
-            text("Name", 0),
-            figure("PID", 68, Column::Pid),
-            figure("CPU", 68, Column::Cpu),
-            figure("Memory", 88, Column::Memory),
-            figure("I/O", 92, Column::Io),
-            figure("GPU", 68, Column::Gpu),
-            figure("Threads", 72, Column::Threads),
+            text("Name", 180),
+            figure("PID", 60, Column::Pid),
+            about("Status", 100, Column::Status),
+            about("User name", 90, Column::User),
+            figure("CPU", 58, Column::Cpu),
+            figure("Memory", 78, Column::Memory),
+            figure("I/O", 80, Column::Io),
+            figure("GPU", 56, Column::Gpu),
+            figure("Threads", 64, Column::Threads),
+            about("Description", 0, Column::Description),
         ];
         const STARTUP: &[ColumnSpec] = &[
             text("Name", 220),
@@ -82,12 +106,14 @@ impl Tab {
             text("Name", 220),
             figure("PID", 68, Column::Pid),
             text("Description", 0),
-            text("Status", 90),
+            text("Status", 80),
+            text("Group", 190),
         ];
         match self {
             Self::Processes => PROCESSES,
             Self::Performance => &[],
             Self::Startup => STARTUP,
+            Self::Users => USERS,
             Self::Details => DETAILS,
             Self::Services => SERVICES,
         }
@@ -103,31 +129,21 @@ pub struct ColumnSpec {
     pub metric: Column,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Graph {
-    Cpu,
-    Memory,
-    Gpu,
-}
+/// Update speeds, as Task Manager names them.
+pub const SPEEDS: [(&str, Option<Duration>); 4] = [
+    ("High", Some(Duration::from_millis(500))),
+    ("Normal", Some(Duration::from_secs(1))),
+    ("Low", Some(Duration::from_secs(4))),
+    ("Paused", None),
+];
 
-impl Graph {
-    pub const ALL: [Self; 3] = [Self::Cpu, Self::Memory, Self::Gpu];
-}
-
-/// One moment of the last minute, in percent.
-pub struct Moment {
-    pub at: Instant,
-    pub cpu: f32,
-    pub memory: f32,
-    /// Unknown while the window is hidden: GPU sampling rests then.
-    pub gpu: Option<f32>,
-}
-
-/// A row of the Startup or Services list.
+/// A row of the Startup, Users or Services list.
 pub struct TableRow {
     pub id: String,
     pub cells: Vec<String>,
     pub icon: isize,
+    /// Drawn as tinted figures.
+    pub usage: Option<Usage>,
 }
 
 /// What the two buttons offer for the current selection; `None` hides the button.
@@ -138,7 +154,12 @@ pub struct Buttons {
 
 pub struct App {
     pub tab: Tab,
-    pub graph: Graph,
+    /// The page open on the Performance tab.
+    pub page: Subject,
+    /// How far the list of pages is scrolled, in pixels.
+    pub page_scroll: i32,
+    /// The processor page has a graph for each logical processor.
+    pub core_graphs: bool,
     pub forest: Forest,
     pub lines: Vec<Line>,
     pub table: Vec<TableRow>,
@@ -147,7 +168,14 @@ pub struct App {
     pub memory: (u64, u64),
     pub totals: Totals,
     pub gpu: Option<GpuLoad>,
-    pub history: VecDeque<Moment>,
+    pub history: History,
+    pub machine: Machine,
+    pub reading: Reading,
+    pub adapters: Vec<Adapter>,
+    pub sessions: Vec<Session>,
+    /// Position in [`SPEEDS`].
+    pub speed: usize,
+    pub by_type: bool,
     pub extra: Extra,
     pub files: HashMap<Key, FileInfo>,
     pub services: Vec<Service>,
@@ -159,7 +187,7 @@ pub struct App {
     pub last_line: usize,
     pub search: String,
     /// Sorted column and direction of each tab.
-    sorts: [(usize, bool); 5],
+    sorts: [(usize, bool); 6],
     pub notice: String,
     pub hotkey: &'static str,
     pub visible: bool,
@@ -167,10 +195,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(workers: Workers, hotkey: &'static str, visible: bool) -> Self {
+    pub fn new(workers: Workers, hotkey: &'static str, visible: bool, speed: usize) -> Self {
         Self {
             tab: Tab::Processes,
-            graph: Graph::Cpu,
+            page: Subject::Cpu,
+            page_scroll: 0,
+            core_graphs: Setting::CoreGraphs.load() == Some(1),
             forest: Forest::default(),
             lines: Vec::new(),
             table: Vec::new(),
@@ -179,7 +209,13 @@ impl App {
             memory: memory(),
             totals: totals(),
             gpu: None,
-            history: VecDeque::new(),
+            history: History::default(),
+            machine: Machine::default(),
+            reading: Reading::default(),
+            adapters: Vec::new(),
+            sessions: Vec::new(),
+            speed,
+            by_type: Setting::GroupByType.load() != Some(0),
             extra: Extra::default(),
             files: HashMap::new(),
             services: Vec::new(),
@@ -190,7 +226,14 @@ impl App {
             last_line: 0,
             search: String::new(),
             // Processes and Details open on the busiest first, the tables by name.
-            sorts: [(1, true), (0, false), (0, false), (2, true), (0, false)],
+            sorts: [
+                (2, true),
+                (0, false),
+                (0, false),
+                (0, false),
+                (4, true),
+                (0, false),
+            ],
             notice: String::new(),
             hotkey,
             visible,
@@ -212,7 +255,7 @@ impl App {
         *sort = if sort.0 == column {
             (column, !sort.1)
         } else {
-            (column, !matches!(spec.metric, Column::Name | Column::Pid))
+            (column, spec.right && spec.metric != Column::Pid)
         };
         self.rebuild();
     }
@@ -224,6 +267,7 @@ impl App {
             Tab::Processes | Tab::Details => {
                 self.lines = self.forest.rows(&View {
                     grouped: self.tab == Tab::Processes,
+                    by_type: self.by_type,
                     expanded: &self.expanded,
                     search: &self.search,
                     sort: self.tab.columns()[column].metric,
@@ -247,6 +291,23 @@ impl App {
                         id: i.entry.id(),
                         cells,
                         icon: i.file.icon,
+                        usage: None,
+                    }
+                });
+                self.table = table(rows, &self.search, column, descending);
+            }
+            Tab::Users => {
+                let rows = self.sessions.iter().map(|s| {
+                    let (usage, n) = self.session_usage(s.id);
+                    let status = if s.connected { "" } else { "Disconnected" };
+                    let mut cells = vec![format!("{} ({n})", s.user), status.into()];
+                    let figures = self.tab.columns().iter().skip(2);
+                    cells.extend(figures.map(|c| cell(c.metric, &usage, 0)));
+                    TableRow {
+                        id: s.id.to_string(),
+                        cells,
+                        icon: 0,
+                        usage: Some(usage),
                     }
                 });
                 self.table = table(rows, &self.search, column, descending);
@@ -263,11 +324,13 @@ impl App {
                         pid,
                         s.display.clone(),
                         s.state_name().into(),
+                        s.group.clone(),
                     ];
                     TableRow {
                         id: s.name.clone(),
                         cells,
                         icon: 0,
+                        usage: None,
                     }
                 });
                 self.table = table(rows, &self.search, column, descending);
@@ -339,6 +402,51 @@ impl App {
         self.services.iter().find(|s| s.name == *id)
     }
 
+    pub fn selected_session(&self) -> Option<&Session> {
+        let id = self
+            .selected_id
+            .as_ref()
+            .filter(|_| self.tab == Tab::Users)?;
+        self.sessions.iter().find(|s| s.id.to_string() == *id)
+    }
+
+    /// What all processes of a session use together, and how many they are.
+    fn session_usage(&self, id: u32) -> (Usage, usize) {
+        let mut all = Usage::default();
+        let mut n = 0;
+        for p in self
+            .forest
+            .procs
+            .iter()
+            .filter(|p| p.key.pid > 4 && p.session == id)
+        {
+            n += 1;
+            let gpu = self.extra.gpu.get(&p.key.pid).map_or(0.0, |g| g.0);
+            all.add(Usage {
+                cpu: p.cpu,
+                memory: p.memory,
+                io: p.io,
+                gpu,
+                threads: p.threads,
+            });
+        }
+        (all, n)
+    }
+
+    /// The selected process, on any tab that lists them.
+    pub fn selected_proc(&self) -> Option<&Proc> {
+        let key = self.selected.filter(|_| self.tab.has_processes())?;
+        Some(&self.forest.procs[self.forest.find(key)?])
+    }
+
+    /// The Explorer behind the taskbar is selected; ending it makes little sense, restarting does.
+    pub fn is_shell_selected(&self) -> bool {
+        self.tab == Tab::Processes
+            && self
+                .selected_proc()
+                .is_some_and(|p| shell_pid() == Some(p.key.pid))
+    }
+
     pub fn selected_startup(&self) -> Option<&StartupItem> {
         let id = self
             .selected_id
@@ -381,7 +489,14 @@ impl App {
             Tab::Processes | Tab::Details => {
                 let n = self.selected_tree().len();
                 Buttons {
-                    primary: Some(("End task", n > 0)),
+                    primary: Some((
+                        if self.is_shell_selected() {
+                            "Restart"
+                        } else {
+                            "End task"
+                        },
+                        n > 0,
+                    )),
                     secondary: Some(("End tree", n > 1)),
                 }
             }
@@ -394,6 +509,10 @@ impl App {
                     secondary: None,
                 }
             }
+            Tab::Users => Buttons {
+                primary: Some(("Disconnect", self.selected_session().is_some())),
+                secondary: None,
+            },
             Tab::Services => {
                 let state = self.selected_service().map(|s| s.pid != 0);
                 Buttons {
@@ -409,6 +528,7 @@ impl App {
         let forest = &self.forest;
         self.files.retain(|k, _| forest.find(*k).is_some());
         self.extra.titles.retain(|k, _| forest.find(*k).is_some());
+        self.extra.users.retain(|k, _| forest.find(*k).is_some());
         self.expanded.retain(|k| forest.find(*k).is_some());
         self.rebuild();
     }
@@ -423,22 +543,11 @@ impl App {
         self.memory = memory();
         self.totals = totals();
         self.extra.apps = snapshot.apps;
+        self.extra.hung = snapshot.hung;
         let now = Instant::now();
-        let gpu = self.gpu.as_ref().filter(|_| self.visible).map(|g| g.total);
-        self.history.push_back(Moment {
-            at: now,
-            cpu: self.cpu,
-            memory: self.memory_percent(),
-            gpu,
-        });
-        // A little over a minute, so the line reaches the left edge.
-        while self
-            .history
-            .front()
-            .is_some_and(|m| now - m.at > Duration::from_secs(66))
-        {
-            self.history.pop_front();
-        }
+        self.history.push(Series::Cpu, now, self.cpu);
+        self.history
+            .push(Series::Memory, now, self.memory_percent());
         self.load(snapshot.procs);
         self.workers
             .request_details(self.forest.procs.iter().map(|p| p.key).collect());
@@ -447,15 +556,46 @@ impl App {
     pub fn take_gpu(&mut self) {
         let load = lock(&self.workers.shared.gpu).take();
         if let Some(load) = load {
-            self.extra.gpu.clone_from(&load.by_pid);
+            if let Some(adapters) = lock(&self.workers.shared.adapters).take() {
+                self.adapters = adapters;
+            }
+            self.extra.gpu = load
+                .by_pid
+                .iter()
+                .map(|(pid, p)| {
+                    let n = self.adapters.iter().position(|a| a.luid == p.adapter);
+                    let engine = n.map_or(p.engine.clone(), |n| format!("GPU {n} - {}", p.engine));
+                    // Next to nothing would show as 0%, so it needs no engine either.
+                    let engine = if p.percent < 0.05 {
+                        String::new()
+                    } else {
+                        engine
+                    };
+                    (*pid, (p.percent, engine))
+                })
+                .collect();
+            self.history.push_gpu(&load);
             self.gpu = Some(load);
             self.reload();
         }
     }
 
+    pub fn take_hardware(&mut self) {
+        let shared = &self.workers.shared;
+        if let Some(m) = lock(&shared.machine).take() {
+            self.machine = m;
+        }
+        let reading = lock(&shared.hardware).take();
+        if let Some(r) = reading {
+            self.history.push_reading(&r);
+            self.reading = r;
+        }
+    }
+
     pub fn take_details(&mut self) {
         let details = mem::take(&mut *lock(&self.workers.shared.details));
-        for (key, file) in details {
+        for Details { key, file, user } in details {
+            self.extra.users.insert(key, user);
             self.extra.titles.insert(key, file.title.clone());
             self.files.insert(key, file);
         }
@@ -467,9 +607,13 @@ impl App {
                     .services
                     .entry(s.pid)
                     .or_default()
-                    .push(s.name.clone());
+                    .push((s.name.clone(), s.display.clone()));
             }
             self.services = s;
+        }
+        let sessions = lock(&self.workers.shared.sessions).take();
+        if let Some(s) = sessions {
+            self.sessions = s;
         }
         let startup = lock(&self.workers.shared.startup).take();
         if let Some(s) = startup {
@@ -492,7 +636,7 @@ impl App {
                 .as_ref()
                 .map_or("…".into(), |g| format!("{:.0}%", g.total)),
             Column::Io => rate(self.forest.procs.iter().map(|p| p.io).sum()),
-            Column::Name | Column::Pid | Column::Threads => String::new(),
+            _ => String::new(),
         }
     }
 
@@ -519,12 +663,40 @@ impl App {
                 String::new()
             }),
             Line::Process(r) if column == 0 => Some(self.label(r)),
-            Line::Process(r) => Some(cell(
-                self.tab.columns().get(column)?.metric,
-                &r.usage,
-                self.proc(r).key.pid,
-            )),
+            Line::Process(r) => Some(self.cell(r, self.tab.columns().get(column)?.metric)),
         }
+    }
+
+    /// The text of any column but the name.
+    pub fn cell(&self, row: &Row, metric: Column) -> String {
+        match metric {
+            Column::Status => match self.forest.status(row.index) {
+                // Details names the normal state, the Processes tab leaves it blank.
+                "" if self.tab == Tab::Details => "Running".into(),
+                status => status.into(),
+            },
+            Column::User => self.forest.user(row.index).into(),
+            Column::Engine => self.forest.engine(row).into(),
+            Column::Description => {
+                let title = &self.forest.titles[row.index];
+                title.clone()
+            }
+            _ => cell(metric, &row.usage, self.proc(row).key.pid),
+        }
+    }
+
+    pub fn pace(&self) -> Option<Duration> {
+        SPEEDS[self.speed].1
+    }
+
+    /// Opens or closes every group.
+    pub fn expand_all(&mut self, open: bool) {
+        self.expanded = if open {
+            self.forest.procs.iter().map(|p| p.key).collect()
+        } else {
+            HashSet::new()
+        };
+        self.rebuild();
     }
 
     pub fn status(&self) -> String {
@@ -533,6 +705,8 @@ impl App {
         }
         let mut s = match self.tab {
             Tab::Startup => format!("{} startup programs", self.startup.len()),
+            Tab::Users if self.sessions.len() == 1 => "1 user".into(),
+            Tab::Users => format!("{} users", self.sessions.len()),
             Tab::Services => format!("{} services", self.services.len()),
             _ => format!("{} processes", self.forest.procs.len()),
         };
@@ -541,6 +715,9 @@ impl App {
             self.cpu,
             self.memory_percent()
         );
+        if self.pace().is_none() {
+            s += "      Updates paused";
+        }
         if !self.hotkey.is_empty() {
             s += &format!("      {} to show or hide", self.hotkey);
         }
@@ -561,11 +738,7 @@ fn table(
         .collect();
     rows.sort_by_cached_key(|r| {
         let c = &r.cells[column];
-        (
-            c.parse::<u64>().unwrap_or(0),
-            c.to_lowercase(),
-            r.id.clone(),
-        )
+        (magnitude(c), c.to_lowercase(), r.id.clone())
     });
     if descending {
         rows.reverse();
@@ -573,4 +746,33 @@ fn table(
     // Stable, so the order above survives within each half.
     rows.sort_by_key(|r| r.cells[column].is_empty());
     rows
+}
+
+/// The size of a figure such as "12", "3.4%" or "1.5 GB", in thousandths; zero for other text.
+fn magnitude(cell: &str) -> u64 {
+    let digits = cell
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(cell.len());
+    let (number, unit) = cell.split_at(digits);
+    let scale = match unit.trim().trim_end_matches("/s") {
+        "" | "%" | "MB" => 1.0,
+        "GB" => 1024.0,
+        _ => return 0,
+    };
+    number
+        .parse::<f64>()
+        .map_or(0, |n| (n * scale * 1000.0) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn figures_sort_by_size_and_names_do_not_count() {
+        assert!(magnitude("1.5 GB") > magnitude("900.0 MB"));
+        assert!(magnitude("1234") > magnitude("99"));
+        assert!(magnitude("10.0%") > magnitude("9.9%"));
+        assert_eq!(magnitude("7-Zip"), 0);
+    }
 }

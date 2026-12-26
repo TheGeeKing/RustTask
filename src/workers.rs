@@ -1,10 +1,10 @@
 //! Background threads. Each leaves its latest result in [`Shared`] and pokes the window.
-use snaptask::{gpu::*, startup, sys::*};
+use snaptask::{control::*, gpu::*, hardware::*, startup, sys::*};
 use std::{
     collections::{HashMap, HashSet},
     mem, ptr,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread,
@@ -16,8 +16,8 @@ pub const WM_SNAPSHOT: u32 = WM_APP + 1;
 pub const WM_GPU: u32 = WM_APP + 2;
 pub const WM_DETAILS: u32 = WM_APP + 3;
 pub const WM_ANSWER: u32 = WM_APP + 4;
+pub const WM_HARDWARE: u32 = WM_APP + 5;
 
-const VISIBLE_EVERY: Duration = Duration::from_secs(1);
 const HIDDEN_EVERY: Duration = Duration::from_secs(5);
 const SERVICES_EVERY: Duration = Duration::from_secs(5);
 
@@ -30,6 +30,21 @@ pub struct FileInfo {
     pub company: String,
 }
 
+/// What was found out about one process.
+pub struct Details {
+    pub key: Key,
+    pub file: FileInfo,
+    pub user: String,
+}
+
+/// How often to take samples; `None` rests until the next message.
+#[derive(Clone, Copy, Default)]
+struct Pace {
+    every: Option<Duration>,
+    /// Take one right away.
+    now: bool,
+}
+
 pub struct StartupItem {
     pub entry: startup::Entry,
     pub file: FileInfo,
@@ -37,7 +52,7 @@ pub struct StartupItem {
 
 enum Request {
     Details(Vec<Key>),
-    /// Reload services and startup entries now.
+    /// Reload services, sessions and startup entries now.
     Tables,
 }
 
@@ -45,10 +60,14 @@ enum Request {
 pub struct Shared {
     pub snapshot: Mutex<Option<Snapshot>>,
     pub gpu: Mutex<Option<GpuLoad>>,
-    pub details: Mutex<Vec<(Key, FileInfo)>>,
+    pub machine: Mutex<Option<Machine>>,
+    pub adapters: Mutex<Option<Vec<Adapter>>>,
+    pub hardware: Mutex<Option<Reading>>,
+    pub sessions: Mutex<Option<Vec<Session>>>,
+    pub details: Mutex<Vec<Details>>,
     pub services: Mutex<Option<Vec<Service>>>,
     pub startup: Mutex<Option<Vec<StartupItem>>>,
-    /// Outcome of the last service command.
+    /// Outcome of the last command that ran in the background.
     pub answer: Mutex<Option<String>>,
 }
 
@@ -57,26 +76,39 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ServiceAction {
+    Start,
+    Stop,
+    Restart,
+}
+
 /// Handles to the running threads.
 pub struct Workers {
     pub shared: Arc<Shared>,
     window: isize,
-    sampler: Sender<bool>,
-    gpu: Sender<bool>,
+    sampler: Sender<Pace>,
+    gpu: Sender<Pace>,
+    hardware: Sender<Pace>,
     files: Sender<Request>,
 }
 
 // Sending to a worker fails only if its thread is gone; there is nothing left to ask then.
 impl Workers {
-    pub fn start(window: isize, sampler: Sampler) -> Self {
+    /// `every` is the pace of a visible window.
+    pub fn start(window: isize, sampler: Sampler, every: Option<Duration>) -> Self {
         let shared = Arc::new(Shared::default());
         let (sampler_tx, sampler_rx) = channel();
         let (gpu_tx, gpu_rx) = channel();
+        let (hardware_tx, hardware_rx) = channel();
         let (files_tx, files_rx) = channel();
+        let pace = Pace { every, now: false };
         let s = Arc::clone(&shared);
-        thread::spawn(move || sample_loop(window, &s, &sampler_rx, sampler));
+        thread::spawn(move || sample_loop(window, &s, &sampler_rx, sampler, pace));
         let s = Arc::clone(&shared);
-        thread::spawn(move || gpu_loop(window, &s, &gpu_rx));
+        thread::spawn(move || gpu_loop(window, &s, &gpu_rx, pace));
+        let s = Arc::clone(&shared);
+        thread::spawn(move || hardware_loop(window, &s, &hardware_rx, pace));
         let s = Arc::clone(&shared);
         thread::spawn(move || file_loop(window, &s, &files_rx));
         Self {
@@ -84,14 +116,22 @@ impl Workers {
             window,
             sampler: sampler_tx,
             gpu: gpu_tx,
+            hardware: hardware_tx,
             files: files_tx,
         }
     }
 
-    /// Refreshes at once, then at the pace that suits a visible or hidden window.
-    pub fn set_visible(&self, visible: bool) {
-        let _ = self.sampler.send(visible);
-        let _ = self.gpu.send(visible);
+    /// Refreshes at once, then at the given pace; a hidden window needs little.
+    pub fn set_pace(&self, visible: bool, every: Option<Duration>) {
+        let hidden = every.map(|_| HIDDEN_EVERY);
+        let pace = Pace {
+            every: if visible { every } else { hidden },
+            now: true,
+        };
+        let _ = self.sampler.send(pace);
+        let _ = self.hardware.send(pace);
+        // GPU counters are the costly ones, so they rest while nobody looks.
+        let _ = self.gpu.send(if visible { pace } else { Pace::default() });
     }
 
     pub fn request_details(&self, keys: Vec<Key>) {
@@ -103,11 +143,20 @@ impl Workers {
     }
 
     /// Starts or stops a service on its own thread: Windows may take many seconds to answer.
-    pub fn control_service(&self, name: String, start: bool) {
-        let (shared, files, window) = (Arc::clone(&self.shared), self.files.clone(), self.window);
-        thread::spawn(move || {
-            let verb = if start { "start" } else { "stop" };
-            let text = match control_service(&name, start) {
+    pub fn control_service(&self, name: String, action: ServiceAction) {
+        let files = self.files.clone();
+        self.run(move || {
+            let (verb, result) = match action {
+                ServiceAction::Start => ("start", control_service(&name, true)),
+                ServiceAction::Stop => ("stop", control_service(&name, false)),
+                ServiceAction::Restart => ("restart", restart_service(&name)),
+            };
+            // Most services settle within a second.
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(1));
+                let _ = files.send(Request::Tables);
+            });
+            match result {
                 Ok(()) => format!("Asked {name} to {verb}."),
                 Err(e) if e.raw_os_error() == Some(5) => {
                     format!(
@@ -115,12 +164,16 @@ impl Workers {
                     )
                 }
                 Err(e) => format!("Couldn't {verb} {name}: {e}"),
-            };
-            *lock(&shared.answer) = Some(text);
+            }
+        });
+    }
+
+    /// Runs something slow on its own thread and shows the text it returns.
+    pub fn run(&self, job: impl FnOnce() -> String + Send + 'static) {
+        let (shared, window) = (Arc::clone(&self.shared), self.window);
+        thread::spawn(move || {
+            *lock(&shared.answer) = Some(job());
             notify(window, WM_ANSWER);
-            // Most services settle within a second.
-            thread::sleep(Duration::from_secs(1));
-            let _ = files.send(Request::Tables);
         });
     }
 }
@@ -130,42 +183,71 @@ fn notify(window: isize, message: u32) {
     unsafe { PostMessageW(window as _, message, 0, 0) };
 }
 
-fn sample_loop(window: isize, shared: &Shared, rx: &Receiver<bool>, mut sampler: Sampler) {
-    // The first wait is short: rates need a second sample to exist at all.
-    let (mut every, mut visible) = (Duration::from_millis(300), true);
-    loop {
-        match rx.recv_timeout(every) {
-            Ok(v) => visible = v,
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+/// Waits for the next sample. Returns whether to take one, or `None` when the app is closing.
+fn wait(rx: &Receiver<Pace>, pace: &mut Pace) -> Option<bool> {
+    let message = match pace.every {
+        Some(every) => rx.recv_timeout(every),
+        None => rx.recv().map_err(Into::into),
+    };
+    match message {
+        Ok(next) => {
+            *pace = next;
+            Some(next.now)
         }
-        every = if visible { VISIBLE_EVERY } else { HIDDEN_EVERY };
-        if let Ok(snapshot) = sampler.sample() {
+        Err(RecvTimeoutError::Timeout) => Some(true),
+        Err(RecvTimeoutError::Disconnected) => None,
+    }
+}
+
+fn sample_loop(
+    window: isize,
+    shared: &Shared,
+    rx: &Receiver<Pace>,
+    mut sampler: Sampler,
+    pace: Pace,
+) {
+    // The first wait is short: rates need a second sample to exist at all.
+    let mut current = Pace {
+        every: Some(Duration::from_millis(300)),
+        now: false,
+    };
+    let mut first = true;
+    while let Some(due) = wait(rx, &mut current) {
+        if mem::take(&mut first) && !current.now {
+            current = pace;
+        }
+        if due && let Ok(snapshot) = sampler.sample() {
             *lock(&shared.snapshot) = Some(snapshot);
             notify(window, WM_SNAPSHOT);
         }
     }
 }
 
-fn gpu_loop(window: isize, shared: &Shared, rx: &Receiver<bool>) {
+fn gpu_loop(window: isize, shared: &Shared, rx: &Receiver<Pace>, mut pace: Pace) {
+    *lock(&shared.adapters) = Some(adapters());
     let Some(mut monitor) = GpuMonitor::open() else {
         return;
     };
-    let mut visible = true;
-    loop {
-        let message = if visible {
-            rx.recv_timeout(VISIBLE_EVERY)
-        } else {
-            rx.recv().map_err(Into::into)
-        };
-        match message {
-            Ok(v) => visible = v,
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-        if visible && let Some(load) = monitor.sample() {
+    while let Some(due) = wait(rx, &mut pace) {
+        if due && let Some(load) = monitor.sample() {
             *lock(&shared.gpu) = Some(load);
             notify(window, WM_GPU);
+        }
+    }
+}
+
+fn hardware_loop(window: isize, shared: &Shared, rx: &Receiver<Pace>, mut pace: Pace) {
+    let mut monitor = HardwareMonitor::new();
+    // Disks and networks show up now; processor speed joins once the slow counters are open.
+    let first = monitor.sample();
+    *lock(&shared.machine) = Some(Machine::read());
+    *lock(&shared.hardware) = Some(first);
+    notify(window, WM_HARDWARE);
+    monitor.open_counters();
+    while let Some(due) = wait(rx, &mut pace) {
+        if due {
+            *lock(&shared.hardware) = Some(monitor.sample());
+            notify(window, WM_HARDWARE);
         }
     }
 }
@@ -177,6 +259,7 @@ fn file_loop(window: isize, shared: &Shared, rx: &Receiver<Request>) {
     let mut done: HashSet<Key> = HashSet::new();
     let mut services_at: Option<Instant> = None;
     let mut startup_loaded = false;
+    let mut groups: HashMap<String, String> = HashMap::new();
     while let Ok(first) = rx.recv() {
         let (mut keys, mut tables) = (None, false);
         // Only the newest process list matters.
@@ -187,7 +270,15 @@ fn file_loop(window: isize, shared: &Shared, rx: &Receiver<Request>) {
             }
         }
         if tables || services_at.is_none_or(|t| t.elapsed() > SERVICES_EVERY) {
-            *lock(&shared.services) = Some(services());
+            let mut list = services();
+            for s in &mut list {
+                let group = groups
+                    .entry(s.name.clone())
+                    .or_insert_with(|| service_group(&s.name));
+                s.group.clone_from(group);
+            }
+            *lock(&shared.services) = Some(list);
+            *lock(&shared.sessions) = Some(sessions());
             services_at = Some(Instant::now());
             notify(window, WM_DETAILS);
         }
@@ -196,10 +287,13 @@ fn file_loop(window: isize, shared: &Shared, rx: &Receiver<Request>) {
             done.retain(|k| current.contains(k));
             let mut batch = Vec::new();
             for key in keys {
-                if done.insert(key)
-                    && let Some(path) = image_path(key)
-                {
-                    batch.push((key, describe(&path, &mut files)));
+                if done.insert(key) {
+                    let path = image_path(key).unwrap_or_default();
+                    batch.push(Details {
+                        key,
+                        file: describe(&path, &mut files),
+                        user: user_of(key).unwrap_or_default(),
+                    });
                 }
                 // Icons come from disk one by one; show them as they arrive.
                 if batch.len() >= 40 {
@@ -234,7 +328,10 @@ fn describe(path: &str, known: &mut HashMap<String, FileInfo>) -> FileInfo {
     let (title, company) = version_info(path).unwrap_or_default();
     let info = FileInfo {
         path: path.to_string(),
-        icon: file_icon(path),
+        icon: match file_icon(path) {
+            0 => generic_icon(),
+            icon => icon,
+        },
         title,
         company,
     };
@@ -242,7 +339,21 @@ fn describe(path: &str, known: &mut HashMap<String, FileInfo>) -> FileInfo {
     info
 }
 
+/// The icon Windows gives programs that bring none.
+fn generic_icon() -> isize {
+    static ICON: OnceLock<isize> = OnceLock::new();
+    *ICON.get_or_init(|| shell_icon(".exe", SHGFI_USEFILEATTRIBUTES))
+}
+
 fn file_icon(path: &str) -> isize {
+    if path.is_empty() {
+        0
+    } else {
+        shell_icon(path, 0)
+    }
+}
+
+fn shell_icon(path: &str, how: SHGFI_FLAGS) -> isize {
     let path = wide(path);
     let mut info = SHFILEINFOW::default();
     // SAFETY: NUL-terminated path and a struct of the size given. Icons are cached for the app's life.
@@ -252,7 +363,7 @@ fn file_icon(path: &str) -> isize {
             0,
             &mut info,
             size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_SMALLICON,
+            SHGFI_ICON | SHGFI_SMALLICON | how,
         )
     };
     info.hIcon as isize

@@ -1,5 +1,5 @@
 //! Colors, fonts and drawing helpers for the light and dark themes.
-use crate::app::Graph;
+use crate::perf::Subject;
 use snaptask::sys::wide;
 use std::{mem, ptr};
 use windows_sys::Win32::{
@@ -33,6 +33,8 @@ pub struct Theme {
     pub heat: [COLORREF; 2],
     pub line: COLORREF,
     pub accent: COLORREF,
+    /// For a program that needs attention.
+    pub alert: COLORREF,
     field: COLORREF,
     pub font: HFONT,
     pub medium: HFONT,
@@ -82,6 +84,7 @@ impl Theme {
                 ],
                 line: pick(rgb(60, 62, 66), rgb(214, 214, 214)),
                 accent: pick(rgb(96, 170, 255), rgb(0, 102, 180)),
+                alert: pick(rgb(255, 120, 110), rgb(190, 30, 20)),
                 font,
                 medium,
                 large: CreateFontIndirectW(&m.lfMessageFont),
@@ -126,17 +129,27 @@ impl Theme {
         }
     }
 
+    /// A one-pixel outline.
+    pub fn frame(&self, dc: HDC, r: &RECT, color: COLORREF) {
+        // SAFETY: the stock DC brush needs no cleanup.
+        unsafe {
+            SetDCBrushColor(dc, color);
+            FrameRect(dc, r, GetStockObject(DC_BRUSH));
+        }
+    }
+
     /// Background of a figure cell; `load` runs from 0 to 1.
     pub fn tint(&self, load: f32) -> COLORREF {
         mix(self.heat[0], self.heat[1], load.clamp(0.0, 1.0))
     }
 
-    pub fn graph_color(&self, graph: Graph) -> COLORREF {
+    pub fn graph_color(&self, subject: &Subject) -> COLORREF {
         let pick = |d, l| if self.dark { d } else { l };
-        match graph {
-            Graph::Cpu => pick(rgb(76, 168, 230), rgb(17, 125, 187)),
-            Graph::Memory => pick(rgb(190, 105, 215), rgb(139, 18, 174)),
-            Graph::Gpu => pick(rgb(112, 190, 84), rgb(66, 140, 20)),
+        match subject {
+            Subject::Cpu | Subject::Gpu(_) => pick(rgb(76, 168, 230), rgb(17, 125, 187)),
+            Subject::Memory => pick(rgb(190, 105, 215), rgb(139, 18, 174)),
+            Subject::Disk(_) => pick(rgb(112, 190, 84), rgb(66, 140, 20)),
+            Subject::Net(_) => pick(rgb(214, 140, 70), rgb(167, 79, 1)),
         }
     }
 

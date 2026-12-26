@@ -2,11 +2,13 @@
 //! The SnapTask window: a native list that shows processes first and fills in the rest later.
 mod app;
 mod paint;
+mod perf;
 mod theme;
 mod workers;
 
 use app::*;
-use snaptask::{autostart::Autostart, sys::*};
+use perf::Subject;
+use snaptask::{autostart::Autostart, control::*, settings::Setting, sys::*};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -17,7 +19,9 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::{
-        LibraryLoader::GetModuleHandleW, SystemInformation::GetSystemTimeAsFileTime, Threading::*,
+        LibraryLoader::{GetModuleHandleW, GetProcAddress},
+        SystemInformation::GetSystemTimeAsFileTime,
+        Threading::*,
     },
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
@@ -49,8 +53,35 @@ const ID_SHOW: usize = 7;
 const ID_EXIT: usize = 8;
 const ID_AUTOSTART: usize = 9;
 const ID_GO_TO_DETAILS: usize = 10;
+const ID_GO_TO_SERVICE: usize = 11;
+const ID_RUN: usize = 12;
+const ID_ON_TOP: usize = 13;
+const ID_HIDE_MINIMIZED: usize = 14;
+const ID_REFRESH: usize = 15;
+const ID_BY_TYPE: usize = 16;
+const ID_EXPAND_ALL: usize = 17;
+const ID_COLLAPSE_ALL: usize = 18;
+const ID_TOGGLE_ROW: usize = 19;
 /// The first tab; the others follow.
 const ID_TAB: usize = 20;
+/// The first title of the menu bar.
+const ID_MENU: usize = 30;
+const ID_DUMP: usize = 40;
+const ID_SEARCH_ONLINE: usize = 41;
+const ID_PROPERTIES: usize = 42;
+const ID_RESTART_SERVICE: usize = 43;
+const ID_SERVICES_CONSOLE: usize = 44;
+const ID_SIGN_OFF: usize = 45;
+const ID_RESOURCE_MONITOR: usize = 46;
+const ID_GRAPH_WHOLE: usize = 47;
+const ID_GRAPH_CORES: usize = 48;
+/// The first update speed, priority and processor; the others follow.
+const ID_SPEED: usize = 50;
+const ID_PRIORITY: usize = 60;
+const ID_ALL_PROCESSORS: usize = 99;
+const ID_PROCESSOR: usize = 100;
+
+const MENUS: [&str; 3] = ["File", "Options", "View"];
 
 // Static control styles, which windows-sys keeps in a much larger module.
 const SS_NOPREFIX: u32 = 0x80;
@@ -65,7 +96,8 @@ const HOTKEYS: [(u32, VIRTUAL_KEY, &str); 2] = [
 #[derive(Clone, Copy)]
 struct Controls {
     window: HWND,
-    tabs: [HWND; 5],
+    menus: [HWND; 3],
+    tabs: [HWND; 6],
     search: HWND,
     primary: HWND,
     secondary: HWND,
@@ -156,7 +188,7 @@ fn refresh() {
             InvalidateRect(c.performance, ptr::null(), 0);
         } else {
             InvalidateRect(c.list, ptr::null(), 0);
-            if tab == Tab::Processes {
+            if tab.has_totals() {
                 // Its header shows live totals.
                 InvalidateRect(send(c.list, LVM_GETHEADER, 0, 0) as HWND, ptr::null(), 0);
             }
@@ -188,7 +220,7 @@ fn switch_tab(c: Controls, tab: Tab) {
             a.tab = tab;
             a.last_line = 0;
             a.rebuild();
-            if matches!(tab, Tab::Startup | Tab::Services) {
+            if matches!(tab, Tab::Startup | Tab::Users | Tab::Services) {
                 a.workers.request_tables();
             }
         });
@@ -241,7 +273,7 @@ fn show_window(c: Controls) {
     with_app(|a| {
         a.notice.clear();
         a.visible = true;
-        a.workers.set_visible(true);
+        a.workers.set_pace(true, a.pace());
     });
     // The hidden app kept sampling, so there is something recent to show right now.
     take_snapshot();
@@ -266,7 +298,7 @@ fn show_window(c: Controls) {
 fn hide_window(c: Controls) {
     with_app(|a| {
         a.visible = false;
-        a.workers.set_visible(false);
+        a.workers.set_pace(false, a.pace());
     });
     // SAFETY: live window of this thread.
     unsafe { ShowWindow(c.window, SW_HIDE) };
@@ -328,9 +360,16 @@ fn collapse_or_go_up() {
 /// The bottom right button, whose meaning depends on the tab.
 fn primary_action(c: Controls) {
     match with_app(|a| a.tab) {
-        Some(Tab::Processes | Tab::Details) => end_selected(false),
+        Some(Tab::Processes | Tab::Details) => {
+            if with_app(|a| a.is_shell_selected()) == Some(true) {
+                restart_shell();
+            } else {
+                end_selected(false);
+            }
+        }
         Some(Tab::Startup) => toggle_startup(c),
-        Some(Tab::Services) => control_selected_service(c, false),
+        Some(Tab::Users) => end_selected_session(c, false),
+        Some(Tab::Services) => control_selected_service(c, ServiceAction::Stop),
         Some(Tab::Performance) | None => {}
     }
 }
@@ -338,8 +377,8 @@ fn primary_action(c: Controls) {
 fn secondary_action(c: Controls) {
     match with_app(|a| a.tab) {
         Some(Tab::Processes | Tab::Details) => end_selected(true),
-        Some(Tab::Services) => control_selected_service(c, true),
-        Some(Tab::Performance | Tab::Startup) | None => {}
+        Some(Tab::Services) => control_selected_service(c, ServiceAction::Start),
+        Some(Tab::Performance | Tab::Startup | Tab::Users) | None => {}
     }
 }
 
@@ -372,23 +411,28 @@ fn toggle_startup(c: Controls) {
     }
 }
 
-fn control_selected_service(c: Controls, start: bool) {
+fn control_selected_service(c: Controls, action: ServiceAction) {
     let Some(service) = with_app(|a| a.selected_service().cloned()).flatten() else {
         return;
     };
-    if (service.pid == 0) != start {
+    if (service.pid == 0) != (action == ServiceAction::Start) {
         return;
     }
-    if !start {
+    if action != ServiceAction::Start {
+        let verb = if action == ServiceAction::Stop {
+            "Stop"
+        } else {
+            "Restart"
+        };
         let text = format!(
-            "Stop {} ({})?\n\nPrograms that rely on it may stop working.",
+            "{verb} {} ({})?\n\nPrograms that rely on it may stop working.",
             service.display, service.name
         );
         if message_box(c.window, &text, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
             return;
         }
     }
-    with_app(|a| a.workers.control_service(service.name, start));
+    with_app(|a| a.workers.control_service(service.name, action));
 }
 
 fn go_to_details(c: Controls) {
@@ -490,7 +534,263 @@ fn end_selected(tree: bool) {
         ),
     };
     show_notice(notice);
-    with_app(|a| a.workers.set_visible(is_visible(c.window)));
+    refresh_now();
+}
+
+/// Takes new samples right away, even while updates are paused.
+fn refresh_now() {
+    with_app(|a| {
+        a.workers.set_pace(a.visible, a.pace());
+        if matches!(a.tab, Tab::Startup | Tab::Users | Tab::Services) {
+            a.workers.request_tables();
+        }
+    });
+}
+
+/// Ends the Explorer that draws the taskbar. Windows starts a new one; we help if it doesn't.
+fn restart_shell() {
+    let Some(key) = with_app(|a| a.selected_proc().map(|p| p.key)).flatten() else {
+        return;
+    };
+    with_app(|a| {
+        a.workers.run(move || {
+            if let Err(e) = end_process(key) {
+                return format!("Couldn't restart Windows Explorer: {e}.");
+            }
+            for _ in 0..16 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if shell_pid().is_some() {
+                    return "Restarted Windows Explorer.".into();
+                }
+            }
+            match std::process::Command::new("explorer.exe").spawn() {
+                Ok(_) => "Restarted Windows Explorer.".into(),
+                Err(e) => format!("Couldn't start Windows Explorer again: {e}"),
+            }
+        });
+    });
+}
+
+fn end_selected_session(c: Controls, sign_off: bool) {
+    let Some(session) = with_app(|a| a.selected_session().cloned()).flatten() else {
+        return;
+    };
+    let user = &session.user;
+    let text = if sign_off {
+        format!("Sign off {user}?\n\nAll their programs will close, and unsaved work will be lost.")
+    } else {
+        format!("Disconnect {user}?\n\nTheir programs keep running until they sign in again.")
+    };
+    if message_box(c.window, &text, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
+        return;
+    }
+    if let Err(e) = end_session(session.id, sign_off) {
+        let verb = if sign_off { "sign off" } else { "disconnect" };
+        message_box(
+            c.window,
+            &format!("Couldn't {verb} {user}: {e}"),
+            MB_ICONWARNING,
+        );
+    }
+    refresh_now();
+}
+
+fn change_priority(c: Controls, class: u32, name: &str) {
+    let Some((key, process)) =
+        with_app(|a| a.selected_proc().map(|p| (p.key, p.name.clone()))).flatten()
+    else {
+        return;
+    };
+    let text = format!(
+        "Change the priority of {process} to {name}?\n\nChanging the priority of some processes can make the PC unstable."
+    );
+    if message_box(c.window, &text, MB_YESNO | MB_ICONQUESTION) != IDYES {
+        return;
+    }
+    show_notice(match set_priority(key, class) {
+        // Without administrator rights, Windows grants High when asked for Realtime.
+        Ok(()) => match priority(key).filter(|now| *now != class) {
+            Some(now) => {
+                let now = PRIORITIES
+                    .iter()
+                    .find(|p| p.1 == now)
+                    .map_or("another", |p| p.0);
+                format!("Windows gave {process} {now} priority instead.")
+            }
+            None => format!("{process} now has {name} priority."),
+        },
+        Err(e) => format!("Couldn't change {process}: {e}."),
+    });
+}
+
+/// Lets the selected process use a processor or not; `None` allows them all.
+fn toggle_processor(processor: Option<usize>) {
+    let Some((key, process)) =
+        with_app(|a| a.selected_proc().map(|p| (p.key, p.name.clone()))).flatten()
+    else {
+        return;
+    };
+    let Some((own, all)) = affinity(key) else {
+        return;
+    };
+    let mask = processor.map_or(all, |i| own ^ (1 << i));
+    show_notice(if mask == 0 {
+        format!("{process} needs at least one processor.")
+    } else {
+        match set_affinity(key, mask) {
+            Ok(()) => format!(
+                "{process} may use {} of {} processors.",
+                mask.count_ones(),
+                all.count_ones()
+            ),
+            Err(e) => format!("Couldn't change {process}: {e}."),
+        }
+    });
+}
+
+fn dump_selected() {
+    let Some((key, name)) =
+        with_app(|a| a.selected_proc().map(|p| (p.key, p.name.clone()))).flatten()
+    else {
+        return;
+    };
+    show_notice(format!("Writing the memory of {name} to a file…"));
+    with_app(|a| {
+        a.workers.run(move || match create_dump(key, &name) {
+            Ok(path) => format!("Saved {}", path.display()),
+            Err(e) => format!("Couldn't create a dump of {name}: {e}"),
+        });
+    });
+}
+
+/// Opens a program, document or address the way the Run dialog would.
+fn open(window: HWND, target: &str) {
+    // SAFETY: NUL-terminated strings that outlive the call.
+    unsafe {
+        ShellExecuteW(
+            window,
+            ptr::null(),
+            wide(target).as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+}
+
+fn search_online(window: HWND) {
+    let words = with_app(|a| {
+        if let Some(p) = a.selected_proc() {
+            let title = a.extra.titles.get(&p.key).cloned().unwrap_or_default();
+            return Some(format!("{} {title}", p.name));
+        }
+        a.selected_startup()
+            .map(|s| s.entry.name().to_string())
+            .or(a
+                .selected_service()
+                .map(|s| format!("{} {}", s.name, s.display)))
+    });
+    let Some(words) = words.flatten() else { return };
+    let query: String = words
+        .trim()
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    open(window, &format!("https://www.bing.com/search?q={query}"));
+}
+
+fn show_properties(window: HWND) {
+    match with_app(|a| a.selected_path()).flatten() {
+        // SAFETY: NUL-terminated path that outlives the call.
+        Some(path) => unsafe {
+            SHObjectProperties(
+                window,
+                SHOP_FILEPATH as u32,
+                wide(&path).as_ptr(),
+                ptr::null(),
+            );
+        },
+        None => show_notice("Windows doesn't say which file this program came from.".into()),
+    }
+}
+
+/// The Run dialog of Windows, under the name Task Manager gives it.
+fn run_new_task(window: HWND) {
+    type RunFileDialog =
+        unsafe extern "system" fn(HWND, HICON, *const u16, *const u16, *const u16, u32);
+    // SAFETY: shell32 exports the dialog as ordinal 61 with this signature, and has since Windows 95;
+    // the strings outlive the call, which returns when the dialog closes.
+    unsafe {
+        let shell = GetModuleHandleW(wide("shell32.dll").as_ptr());
+        if let Some(f) = GetProcAddress(shell, 61 as *const u8) {
+            let run = std::mem::transmute::<unsafe extern "system" fn() -> isize, RunFileDialog>(f);
+            let title = wide("Create new task");
+            let text = wide(
+                "Type the name of a program, folder, document or website, and Windows will open it.",
+            );
+            run(
+                window,
+                ptr::null_mut(),
+                ptr::null(),
+                title.as_ptr(),
+                text.as_ptr(),
+                0,
+            );
+        }
+    }
+}
+
+fn go_to_service(c: Controls) {
+    let name = with_app(|a| {
+        let pid = a.selected_proc()?.key.pid;
+        a.services
+            .iter()
+            .find(|s| s.pid == pid)
+            .map(|s| s.name.clone())
+    });
+    let Some(name) = name.flatten() else { return };
+    set_text(c.search, "");
+    with_app(|a| {
+        a.tab = Tab::Services;
+        a.selected_id = Some(name);
+        a.rebuild();
+    });
+    switch_tab(c, Tab::Services);
+    // SAFETY: live window.
+    unsafe { SetFocus(c.list) };
+}
+
+fn keep_on_top(window: HWND, on: bool) {
+    let place = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    // SAFETY: live window of this thread.
+    unsafe {
+        SetWindowPos(
+            window,
+            place,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+}
+
+fn is_on(setting: Setting) -> bool {
+    setting.load() == Some(1)
+}
+
+/// Turns a setting around and returns its new state.
+fn flip(setting: Setting) -> bool {
+    let on = !is_on(setting);
+    setting.save(u32::from(on));
+    on
 }
 
 /// Shows a message in the status bar for a few seconds.
@@ -530,16 +830,112 @@ fn open_location(window: HWND) {
     };
 }
 
-fn popup(window: HWND, items: &[(usize, &str, MENU_ITEM_FLAGS)], at: POINT) {
-    // SAFETY: the menu lives until DestroyMenu; the choice comes back as WM_COMMAND.
+enum Item<'a> {
+    Command(usize, &'a str, MENU_ITEM_FLAGS),
+    Line,
+    Menu(&'a str, Vec<Item<'a>>),
+}
+use Item::{Command, Line, Menu};
+
+fn build_menu(items: &[Item]) -> HMENU {
+    // SAFETY: a submenu belongs to the menu it is added to, which destroys it.
     unsafe {
         let menu = CreatePopupMenu();
-        for (id, text, flags) in items {
-            AppendMenuW(menu, MF_STRING | flags, *id, wide(text).as_ptr());
+        for item in items {
+            match item {
+                Command(id, text, flags) => {
+                    AppendMenuW(menu, MF_STRING | flags, *id, wide(text).as_ptr())
+                }
+                Line => AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()),
+                Menu(text, items) => {
+                    let below = build_menu(items) as usize;
+                    AppendMenuW(menu, MF_POPUP, below, wide(text).as_ptr())
+                }
+            };
         }
+        menu
+    }
+}
+
+fn popup(window: HWND, items: &[Item], at: POINT) {
+    // SAFETY: the menu lives until DestroyMenu; the choice comes back as WM_COMMAND.
+    unsafe {
+        let menu = build_menu(items);
         TrackPopupMenu(menu, TPM_RIGHTBUTTON, at.x, at.y, 0, window, ptr::null());
         DestroyMenu(menu);
     }
+}
+
+fn checked(on: bool) -> MENU_ITEM_FLAGS {
+    if on { MF_CHECKED } else { MF_UNCHECKED }
+}
+
+fn enabled(on: bool) -> MENU_ITEM_FLAGS {
+    if on { MF_ENABLED } else { MF_GRAYED }
+}
+
+/// Opens one of the menus of the menu bar below its title.
+fn open_menu(c: Controls, which: usize) {
+    let mut r = RECT::default();
+    // SAFETY: live window and valid out pointer.
+    unsafe { GetWindowRect(c.menus[which], &mut r) };
+    let Some((speed, by_type, grouped)) =
+        with_app(|a| (a.speed, a.by_type, a.tab == Tab::Processes))
+    else {
+        return;
+    };
+    let items = match which {
+        0 => vec![
+            Command(ID_RUN, "Run new task", MF_ENABLED),
+            Line,
+            Command(ID_EXIT, "Exit", MF_ENABLED),
+        ],
+        1 => vec![
+            Command(
+                ID_ON_TOP,
+                "Always on top",
+                checked(is_on(Setting::AlwaysOnTop)),
+            ),
+            Command(
+                ID_HIDE_MINIMIZED,
+                "Hide when minimized",
+                checked(is_on(Setting::HideWhenMinimized)),
+            ),
+            Line,
+            Command(
+                ID_AUTOSTART,
+                "Start with Windows",
+                checked(Autostart::default().is_on()),
+            ),
+        ],
+        _ => vec![
+            Command(ID_REFRESH, "Refresh now\tF5", MF_ENABLED),
+            Menu(
+                "Update speed",
+                SPEEDS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| Command(ID_SPEED + i, s.0, checked(i == speed)))
+                    .collect(),
+            ),
+            Line,
+            Command(
+                ID_BY_TYPE,
+                "Group by type",
+                checked(by_type) | enabled(grouped),
+            ),
+            Command(ID_EXPAND_ALL, "Expand all", enabled(grouped)),
+            Command(ID_COLLAPSE_ALL, "Collapse all", enabled(grouped)),
+        ],
+    };
+    popup(
+        c.window,
+        &items,
+        POINT {
+            x: r.left,
+            y: r.bottom,
+        },
+    );
 }
 
 fn context_menu(c: Controls, l: LPARAM) {
@@ -565,57 +961,122 @@ fn context_menu(c: Controls, l: LPARAM) {
         // SAFETY: live window and valid point.
         unsafe { ClientToScreen(c.list, &mut at) };
     }
-    let state = |b: &Option<(&str, bool)>| {
-        if b.is_some_and(|b| b.1) {
-            MF_ENABLED
-        } else {
-            MF_GRAYED
-        }
-    };
+    let state = |b: &Option<(&str, bool)>| enabled(b.is_some_and(|b| b.1));
     let (first, second) = (state(&buttons.primary), state(&buttons.secondary));
+    let primary = buttons.primary.map_or("", |b| b.0);
+    let end = format!("{primary}\tDel");
     let end_tree = format!("End tree ({tree} processes)\tShift+Del");
-    let locate = (ID_LOCATE, "Open file location", MF_ENABLED);
+    let about = || {
+        [
+            Command(ID_LOCATE, "Open file location", MF_ENABLED),
+            Command(ID_SEARCH_ONLINE, "Search online", MF_ENABLED),
+            Command(ID_PROPERTIES, "Properties", MF_ENABLED),
+        ]
+    };
+    let mut items = Vec::new();
+    // Filled below; declared here so that the menu can borrow the text.
+    let processors: Vec<String>;
     match tab {
-        Tab::Performance => {}
-        Tab::Processes => popup(
-            c.window,
-            &[
-                (ID_PRIMARY, "End task\tDel", first),
-                (ID_SECONDARY, &end_tree, second),
-                locate,
-                (ID_GO_TO_DETAILS, "Go to details", MF_ENABLED),
-            ],
-            at,
-        ),
-        Tab::Details => popup(
-            c.window,
-            &[
-                (ID_PRIMARY, "End task\tDel", first),
-                (ID_SECONDARY, &end_tree, second),
-                locate,
-            ],
-            at,
-        ),
-        Tab::Startup => {
-            popup(
-                c.window,
-                &[
-                    (ID_PRIMARY, buttons.primary.map_or("", |b| b.0), first),
-                    locate,
-                ],
-                at,
-            );
+        Tab::Performance => return,
+        Tab::Processes => {
+            let group = with_app(|a| a.row(line).map(|r| (r.below > 0, r.expanded))).flatten();
+            let (has_group, open) = group.unwrap_or_default();
+            items.extend([
+                Command(
+                    ID_TOGGLE_ROW,
+                    if open { "Collapse" } else { "Expand" },
+                    enabled(has_group),
+                ),
+                Command(ID_PRIMARY, &end, first),
+                Command(ID_SECONDARY, &end_tree, second),
+                Line,
+                Command(ID_DUMP, "Create dump file", MF_ENABLED),
+                Line,
+                Command(ID_GO_TO_DETAILS, "Go to details", MF_ENABLED),
+            ]);
+            items.extend(about());
         }
-        Tab::Services => popup(
-            c.window,
-            &[
-                (ID_SECONDARY, "Start", second),
-                (ID_PRIMARY, "Stop", first),
-                (ID_GO_TO_DETAILS, "Go to details", first),
-            ],
-            at,
-        ),
+        Tab::Details => {
+            let Some((key, serves)) = with_app(|a| {
+                let key = a.selected_proc()?.key;
+                Some((key, a.services.iter().any(|s| s.pid == key.pid)))
+            })
+            .flatten() else {
+                return;
+            };
+            let now = priority(key);
+            let priorities = PRIORITIES
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Command(ID_PRIORITY + i, p.0, checked(now == Some(p.1))))
+                .collect();
+            items.extend([
+                Command(ID_PRIMARY, &end, first),
+                Command(ID_SECONDARY, &end_tree, second),
+                Line,
+                Menu("Set priority", priorities),
+            ]);
+            if let Some((own, all)) = affinity(key) {
+                processors = (0..usize::BITS).map(|i| format!("CPU {i}")).collect();
+                let mut list = vec![
+                    Command(ID_ALL_PROCESSORS, "All processors", checked(own == all)),
+                    Line,
+                ];
+                list.extend(
+                    processors
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| all >> i & 1 == 1)
+                        .map(|(i, name)| {
+                            Command(ID_PROCESSOR + i, name, checked(own >> i & 1 == 1))
+                        }),
+                );
+                items.push(Menu("Set affinity", list));
+            }
+            items.extend([Line, Command(ID_DUMP, "Create dump file", MF_ENABLED), Line]);
+            items.extend(about());
+            items.push(Command(ID_GO_TO_SERVICE, "Go to service", enabled(serves)));
+        }
+        Tab::Startup => {
+            items.extend([Command(ID_PRIMARY, primary, first), Line]);
+            items.extend(about());
+        }
+        Tab::Users => items.extend([
+            Command(ID_PRIMARY, "Disconnect", first),
+            Command(ID_SIGN_OFF, "Sign off", first),
+        ]),
+        Tab::Services => items.extend([
+            Command(ID_SECONDARY, "Start", second),
+            Command(ID_PRIMARY, "Stop", first),
+            Command(ID_RESTART_SERVICE, "Restart", first),
+            Line,
+            Command(ID_SERVICES_CONSOLE, "Open Services", MF_ENABLED),
+            Command(ID_SEARCH_ONLINE, "Search online", MF_ENABLED),
+            Command(ID_GO_TO_DETAILS, "Go to details", first),
+        ]),
     }
+    popup(c.window, &items, at);
+}
+
+/// The menu of the Performance page.
+fn graph_menu(window: HWND, at: POINT) {
+    let Some((on_cpu, cores)) = with_app(|a| (a.page == Subject::Cpu, a.core_graphs)) else {
+        return;
+    };
+    let mut items = Vec::new();
+    if on_cpu {
+        let views = vec![
+            Command(ID_GRAPH_WHOLE, "Overall utilization", checked(!cores)),
+            Command(ID_GRAPH_CORES, "Logical processors", checked(cores)),
+        ];
+        items.extend([Menu("Change graph to", views), Line]);
+    }
+    items.push(Command(
+        ID_RESOURCE_MONITOR,
+        "Open Resource Monitor",
+        MF_ENABLED,
+    ));
+    popup(window, &items, at);
 }
 
 fn point(l: LPARAM) -> POINT {
@@ -633,8 +1094,9 @@ fn toggle_autostart(c: Controls) {
     }
 }
 
-/// Heights of the tab strip and the bottom bar, at 96 DPI.
-const TOP: i32 = 36;
+/// Heights of the menu bar, that with the tab strip, and the bottom bar, at 96 DPI.
+const MENU: i32 = 24;
+const TOP: i32 = MENU + 34;
 const BAR: i32 = 44;
 
 fn tray(window: HWND, add: bool) {
@@ -668,13 +1130,19 @@ fn layout(c: Controls) {
         let place = |window, x, y, w: i32, h: i32| MoveWindow(window, x, y, w.max(0), h.max(0), 1);
         let (top, bar) = (px(TOP), px(BAR));
 
+        let mut x = px(2);
+        for (window, width) in c.menus.into_iter().zip([40, 62, 46]) {
+            place(window, x, px(1), px(width), px(MENU - 2));
+            x += px(width);
+        }
         let mut x = px(6);
-        for (window, width) in c.tabs.into_iter().zip([82, 92, 68, 66, 72]) {
-            place(window, x, px(7), px(width), top - px(7));
+        let tab_top = px(MENU + 5);
+        for (window, width) in c.tabs.into_iter().zip([82, 92, 68, 58, 66, 72]) {
+            place(window, x, tab_top, px(width), top - tab_top);
             x += px(width);
         }
         let search = px(260).min(w - x - px(20));
-        place(c.search, w - search - px(10), px(7), search, px(22));
+        place(c.search, w - search - px(10), tab_top, search, px(22));
 
         // The list measures its header only when its own size changes.
         place(c.list, 0, top, w, h - top - bar - 1);
@@ -711,11 +1179,13 @@ fn apply_theme(c: Controls) {
     let dpi = unsafe { GetDpiForWindow(c.window) } as i32;
     let theme = Theme::load(dpi);
     theme.apply(c.window, &[c.search, c.primary, c.secondary, c.list]);
-    for w in c
-        .tabs
-        .into_iter()
-        .chain([c.search, c.primary, c.secondary, c.list, c.status])
-    {
+    for w in c.menus.into_iter().chain(c.tabs).chain([
+        c.search,
+        c.primary,
+        c.secondary,
+        c.list,
+        c.status,
+    ]) {
         send(w, WM_SETFONT, theme.font as usize, 1);
     }
     send(c.list, LVM_SETBKCOLOR, 0, theme.background as isize);
@@ -753,6 +1223,18 @@ fn create_controls(window: HWND) -> Controls {
             )
         }
     };
+    let mut id = ID_MENU;
+    let menus = MENUS.map(|title| {
+        id += 1;
+        // The ampersand makes Alt and the first letter open it.
+        make(
+            "BUTTON",
+            &format!("&{title}"),
+            BS_OWNERDRAW as u32,
+            0,
+            id - 1,
+        )
+    });
     let mut id = ID_TAB;
     let tabs = Tab::ALL.map(|t| {
         id += 1;
@@ -817,6 +1299,7 @@ fn create_controls(window: HWND) -> Controls {
     }
     Controls {
         window,
+        menus,
         tabs,
         search,
         primary,
@@ -860,7 +1343,7 @@ unsafe extern "system" fn header_proc(
     // SAFETY: forwards the message unchanged.
     let result = unsafe { DefSubclassProc(window, message, w, l) };
     if message == HDM_LAYOUT && result != 0 {
-        let tall = with_app(|a| a.tab == Tab::Processes) == Some(true);
+        let tall = with_app(|a| a.tab.has_totals()) == Some(true);
         // SAFETY: HDM_LAYOUT carries an HDLAYOUT with valid pointers.
         unsafe {
             let h = (if tall { 48 } else { 26 }) * GetDpiForWindow(window) as i32 / 96;
@@ -904,20 +1387,48 @@ unsafe extern "system" fn performance_proc(
             // SAFETY: live window.
             unsafe { SetFocus(window) };
             let at = point(l);
+            let scroll = with_app(|a| a.page_scroll).unwrap_or_default();
             let item = with_theme(|t| {
                 (at.x < t.px(paint::SIDEBAR))
-                    .then(|| (at.y - t.px(8)).max(0) / t.px(paint::SIDEBAR_ITEM))
+                    .then(|| (at.y + scroll - t.px(8)).max(0) / t.px(paint::SIDEBAR_ITEM))
             });
-            choose_graph(item.flatten().map(|i| i as usize));
+            choose_page(window, item.flatten().map(|i| i as usize));
+            0
+        }
+        WM_LBUTTONDBLCLK | WM_RBUTTONUP => {
+            let mut at = point(l);
+            let on_page = with_theme(|t| at.x > t.px(paint::SIDEBAR)).unwrap_or_default();
+            if on_page && message == WM_RBUTTONUP {
+                // SAFETY: live windows and a valid point.
+                let parent = unsafe {
+                    ClientToScreen(window, &mut at);
+                    GetParent(window)
+                };
+                graph_menu(parent, at);
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let turn = i32::from((w >> 16) as i16);
+            scroll_pages(window, |now, item| now - turn * item / WHEEL_DELTA as i32);
+            0
+        }
+        WM_SIZE => {
+            scroll_pages(window, |now, _| now);
             0
         }
         WM_KEYDOWN if matches!(w as u16, VK_UP | VK_DOWN) => {
-            let now = with_app(|a| a.graph as usize).unwrap_or_default();
-            choose_graph(if w as u16 == VK_DOWN {
-                Some(now + 1)
-            } else {
-                now.checked_sub(1)
-            });
+            let now = with_app(|a| perf::pages(a).iter().position(|p| p.subject == a.page))
+                .flatten()
+                .unwrap_or_default();
+            choose_page(
+                window,
+                if w as u16 == VK_DOWN {
+                    Some(now + 1)
+                } else {
+                    now.checked_sub(1)
+                },
+            );
             0
         }
         // SAFETY: forwards the message unchanged.
@@ -925,11 +1436,40 @@ unsafe extern "system" fn performance_proc(
     }
 }
 
-fn choose_graph(item: Option<usize>) {
-    if let Some(&g) = item.and_then(|i| Graph::ALL.get(i)) {
-        with_app(|a| a.graph = g);
-        refresh();
+fn choose_page(window: HWND, index: Option<usize>) {
+    let Some(i) = index else { return };
+    let found = with_app(|a| {
+        let subject = perf::pages(a).get(i)?.subject.clone();
+        a.page = subject;
+        Some(())
+    });
+    if found.flatten().is_none() {
+        return;
     }
+    // Bring it into view when only a part of it shows.
+    let mut r = RECT::default();
+    // SAFETY: live window and valid out pointer.
+    unsafe { GetClientRect(window, &mut r) };
+    scroll_pages(window, |now, item| {
+        let top = i as i32 * item;
+        now.clamp((top + item * 5 / 4 - r.bottom).min(top), top)
+    });
+    refresh();
+}
+
+/// Moves the list of pages; `to` gets the position now and the height of an item.
+fn scroll_pages(window: HWND, to: impl Fn(i32, i32) -> i32) {
+    let mut r = RECT::default();
+    // SAFETY: live window and valid out pointer.
+    unsafe { GetClientRect(window, &mut r) };
+    with_theme(|t| {
+        with_app(|a| {
+            let last = paint::sidebar_overflow(t, perf::pages(a).len(), r.bottom);
+            a.page_scroll = to(a.page_scroll, t.px(paint::SIDEBAR_ITEM)).clamp(0, last);
+        })
+    });
+    // SAFETY: live window.
+    unsafe { InvalidateRect(window, ptr::null(), 0) };
 }
 
 /// The list view gets its header's notifications, so header painting happens here.
@@ -1098,7 +1638,64 @@ fn on_command(c: Controls, w: WPARAM) {
         (ID_PRIMARY, _) => primary_action(c),
         (ID_SECONDARY, _) => secondary_action(c),
         (ID_GO_TO_DETAILS, _) => go_to_details(c),
-        (id, BN_CLICKED) if (ID_TAB..ID_TAB + 5).contains(&id) => {
+        (ID_GO_TO_SERVICE, _) => go_to_service(c),
+        (ID_TOGGLE_ROW, _) => {
+            if let Some(line) = with_app(|a| a.selected_line()).flatten() {
+                toggle_row(line, None);
+            }
+        }
+        (ID_RUN, _) => run_new_task(c.window),
+        (ID_ON_TOP, _) => keep_on_top(c.window, flip(Setting::AlwaysOnTop)),
+        (ID_HIDE_MINIMIZED, _) => {
+            flip(Setting::HideWhenMinimized);
+        }
+        (ID_REFRESH, _) => refresh_now(),
+        (ID_BY_TYPE, _) => {
+            with_app(|a| {
+                a.by_type = !a.by_type;
+                Setting::GroupByType.save(u32::from(a.by_type));
+                a.rebuild();
+            });
+            refresh();
+        }
+        (ID_EXPAND_ALL | ID_COLLAPSE_ALL, _) => {
+            with_app(|a| a.expand_all(w & 0xffff == ID_EXPAND_ALL));
+            refresh();
+        }
+        (id, _) if (ID_SPEED..ID_SPEED + SPEEDS.len()).contains(&id) => {
+            with_app(|a| {
+                a.speed = id - ID_SPEED;
+                Setting::UpdateSpeed.save(a.speed as u32);
+                a.workers.set_pace(true, a.pace());
+            });
+            refresh();
+        }
+        (id, _) if (ID_PRIORITY..ID_PRIORITY + PRIORITIES.len()).contains(&id) => {
+            let (name, class) = PRIORITIES[id - ID_PRIORITY];
+            change_priority(c, class, name);
+        }
+        (ID_ALL_PROCESSORS, _) => toggle_processor(None),
+        (id, _) if (ID_PROCESSOR..ID_PROCESSOR + usize::BITS as usize).contains(&id) => {
+            toggle_processor(Some(id - ID_PROCESSOR));
+        }
+        (ID_DUMP, _) => dump_selected(),
+        (ID_SEARCH_ONLINE, _) => search_online(c.window),
+        (ID_PROPERTIES, _) => show_properties(c.window),
+        (ID_RESTART_SERVICE, _) => control_selected_service(c, ServiceAction::Restart),
+        (ID_SERVICES_CONSOLE, _) => open(c.window, "services.msc"),
+        (ID_RESOURCE_MONITOR, _) => open(c.window, "resmon.exe"),
+        (ID_SIGN_OFF, _) => end_selected_session(c, true),
+        (ID_GRAPH_WHOLE | ID_GRAPH_CORES, _) => {
+            with_app(|a| {
+                a.core_graphs = w & 0xffff == ID_GRAPH_CORES;
+                Setting::CoreGraphs.save(u32::from(a.core_graphs));
+            });
+            refresh();
+        }
+        (id, BN_CLICKED) if (ID_MENU..ID_MENU + MENUS.len()).contains(&id) => {
+            open_menu(c, id - ID_MENU)
+        }
+        (id, BN_CLICKED) if (ID_TAB..ID_TAB + Tab::ALL.len()).contains(&id) => {
             switch_tab(c, Tab::ALL[id - ID_TAB])
         }
         (ID_LOCATE, _) => open_location(c.window),
@@ -1129,6 +1726,12 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             with_app(App::take_gpu);
             refresh();
         }
+        WM_HARDWARE => {
+            with_app(App::take_hardware);
+            if with_app(|a| a.tab) == Some(Tab::Performance) {
+                refresh();
+            }
+        }
         WM_DETAILS => {
             with_app(App::take_details);
             refresh();
@@ -1147,6 +1750,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             {
                 let active = with_app(|a| a.tab) == Some(tab);
                 with_theme(|t| paint::tab(t, d, tab, active));
+            } else if let Some(title) = (d.CtlID as usize)
+                .checked_sub(ID_MENU)
+                .and_then(|i| MENUS.get(i))
+            {
+                with_theme(|t| paint::menu_title(t, d, title));
             }
             return 1;
         }
@@ -1163,11 +1771,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_TRAY => match l as u32 {
             WM_LBUTTONUP => show_window(c),
             WM_RBUTTONUP => {
-                let startup = if Autostart::default().is_on() {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
+                let startup = checked(Autostart::default().is_on());
                 let mut at = POINT::default();
                 // SAFETY: valid out pointer; the menu only closes properly for a foreground window.
                 unsafe {
@@ -1177,9 +1781,9 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 popup(
                     window,
                     &[
-                        (ID_SHOW, "Show SnapTask", MF_ENABLED),
-                        (ID_AUTOSTART, "Start with Windows", startup),
-                        (ID_EXIT, "Exit", MF_ENABLED),
+                        Command(ID_SHOW, "Show SnapTask", MF_ENABLED),
+                        Command(ID_AUTOSTART, "Start with Windows", startup),
+                        Command(ID_EXIT, "Exit", MF_ENABLED),
                     ],
                     at,
                 );
@@ -1200,6 +1804,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             with_app(|a| a.notice.clear());
             refresh();
         }
+        WM_SIZE if w as u32 == SIZE_MINIMIZED => {
+            if is_on(Setting::HideWhenMinimized) {
+                hide_window(c);
+            }
+        }
         WM_SIZE => layout(c),
         WM_GETMINMAXINFO => {
             // SAFETY: the message carries a MINMAXINFO.
@@ -1207,7 +1816,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 let dpi = GetDpiForWindow(window) as i32;
                 (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT {
                     x: 700 * dpi / 96,
-                    y: 300 * dpi / 96,
+                    y: 420 * dpi / 96,
                 };
             }
         }
@@ -1285,14 +1894,18 @@ fn shortcut(c: Controls, msg: &MSG) -> bool {
         (WM_KEYDOWN, VK_TAB) if ctrl => {
             // SAFETY: reads keyboard state only.
             let step = if unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0 {
-                4
+                Tab::ALL.len() - 1
             } else {
                 1
             };
             let now = with_app(|a| a.tab as usize).unwrap_or_default();
-            switch_tab(c, Tab::ALL[(now + step) % 5]);
+            switch_tab(c, Tab::ALL[(now + step) % Tab::ALL.len()]);
             // SAFETY: live window.
-            unsafe { SetFocus(c.tabs[(now + step) % 5]) };
+            unsafe { SetFocus(c.tabs[(now + step) % c.tabs.len()]) };
+            true
+        }
+        (WM_KEYDOWN, VK_F5) => {
+            refresh_now();
             true
         }
         (WM_KEYDOWN, VK_F) if ctrl && with_app(|a| a.tab) != Some(Tab::Performance) => {
@@ -1465,7 +2078,10 @@ fn main() {
 
         let mut sampler = Sampler::new();
         let first = sampler.sample().unwrap_or_default();
-        let mut app = App::new(Workers::start(window as isize, sampler), hotkey, !hidden);
+        let speed = Setting::UpdateSpeed.load().map(|s| s as usize);
+        let speed = speed.filter(|s| *s < SPEEDS.len()).unwrap_or(1);
+        let workers = Workers::start(window as isize, sampler, SPEEDS[speed].1);
+        let mut app = App::new(workers, hotkey, !hidden, speed);
         app.take_snapshot(first);
         // Rates are unknown yet, so this moment would draw as a false zero.
         app.history.clear();
@@ -1473,8 +2089,11 @@ fn main() {
         CONTROLS.set(Some(c));
         apply_theme(c);
         switch_tab(c, Tab::Processes);
+        if is_on(Setting::AlwaysOnTop) {
+            keep_on_top(window, true);
+        }
         if hidden {
-            with_app(|a| a.workers.set_visible(false));
+            with_app(|a| a.workers.set_pace(false, a.pace()));
         } else {
             place_near_cursor(window);
             ShowWindow(window, SW_SHOWNORMAL);
