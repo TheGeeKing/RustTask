@@ -15,6 +15,7 @@ pub enum Subject {
     Net(u64),
     /// By LUID.
     Gpu(String),
+    Power,
 }
 
 /// One line on a graph.
@@ -32,6 +33,7 @@ pub enum Series {
     Engine(String, String),
     Dedicated(String),
     Shared(String),
+    Power,
 }
 
 /// The last minute of every series.
@@ -187,7 +189,7 @@ fn marked(name: &'static str, value: String, mark: Mark) -> Stat {
 
 pub fn pages(a: &App) -> Vec<Page> {
     let r = &a.reading;
-    let mut out = vec![cpu(a), memory(a)];
+    let mut out = vec![cpu(a), memory(a), power(a)];
     out.extend(r.disks.iter().map(|d| disk(a, d)));
     out.extend(r.nets.iter().map(|n| net(a, n)));
     out.extend(a.adapters.iter().enumerate().map(|(i, g)| gpu(a, i, g)));
@@ -242,6 +244,8 @@ fn cpu(a: &App) -> Page {
             ),
         ),
     ]);
+    let power = a.power();
+    stats.push(stat("Power", watts(power.cpu, power.cpu_measured)));
     let mut facts = Vec::new();
     if m.logical > 0 {
         let on = if m.virtualization {
@@ -529,6 +533,9 @@ fn gpu(a: &App, i: usize, g: &Adapter) -> Page {
         mine.filter(|p| p.percent >= 0.05).count()
     });
     stats.push(stat("Processes using it", users.to_string()));
+    if let Some(w) = load.and_then(|l| l.watts) {
+        stats.push(stat("Power", watts(w, true)));
+    }
     Page {
         subject: Subject::Gpu(g.luid.clone()),
         name: format!("GPU {i}"),
@@ -541,6 +548,73 @@ fn gpu(a: &App, i: usize, g: &Adapter) -> Page {
         stats,
         facts: Vec::new(),
     }
+}
+
+fn power(a: &App) -> Page {
+    let p = a.power();
+    let total = watts(p.total, p.total_measured);
+    let chart = |caption| {
+        Chart::scaled(caption, &a.history, vec![Series::Power], 50.0, |w| {
+            watts(w as f32, true)
+        })
+    };
+    let mut stats = vec![
+        stat("Whole PC", total.clone()),
+        stat("CPU", watts(p.cpu, p.cpu_measured)),
+    ];
+    stats.extend(p.gpu.map(|w| stat("GPU", watts(w, true))));
+    stats.extend(p.rest.map(|w| stat("Everything else", watts(w, false))));
+    let source = |measured| if measured { "Measured" } else { "Estimated" };
+    let mut facts = vec![
+        ("Whole PC", source(p.total_measured).to_string()),
+        ("CPU", source(p.cpu_measured).into()),
+    ];
+    facts.extend(gpu_source(a, p.total_measured).map(|s| ("GPU", s.into())));
+    facts.push(("External screens", "Not included".into()));
+    Page {
+        subject: Subject::Power,
+        name: "Power".into(),
+        brief: vec![total],
+        title: "Power".into(),
+        subtitle: if p.total_measured {
+            "Measured by the battery"
+        } else {
+            "Approximate"
+        }
+        .into(),
+        preview: chart(""),
+        charts: vec![(1.0, vec![chart("Power draw")])],
+        composition: Vec::new(),
+        stats,
+        facts,
+    }
+}
+
+/// How well the power of the graphics cards is known. `None` when there is nothing to say.
+fn gpu_source(a: &App, total_measured: bool) -> Option<&'static str> {
+    // Virtual adapters have no place on a bus.
+    let real = || a.adapters.iter().filter(|g| g.bus.is_some());
+    let load = |g: &Adapter| a.gpu.as_ref()?.adapters.get(&g.luid);
+    let cards = || real().filter(|g| !load(g).is_some_and(|l| l.built_in));
+    if total_measured || real().next().is_none() {
+        return None;
+    }
+    if a.reading.battery.in_use {
+        return Some("Not read on battery");
+    }
+    let known = cards().filter(|g| load(g).is_some_and(|l| l.watts.is_some()));
+    Some(match (known.count(), cards().count()) {
+        (_, 0) => "Part of the CPU",
+        (0, _) => "Not reported",
+        (known, all) if known < all => "Partly measured",
+        _ => "Measured",
+    })
+}
+
+/// `~` marks an estimate.
+fn watts(v: f32, measured: bool) -> String {
+    let about = if measured { "" } else { "~" };
+    format!("{about}{v:.0} W")
 }
 
 /// `VideoDecode` as "Video Decode"; names that already have spaces stay.
@@ -692,12 +766,68 @@ mod tests {
             [
                 Subject::Cpu,
                 Subject::Memory,
+                Subject::Power,
                 Subject::Disk(0),
                 Subject::Disk(1),
                 Subject::Net(7),
                 Subject::Gpu("0x0_0x1".into()),
             ]
         );
+    }
+
+    #[test]
+    fn only_estimates_are_marked_as_such() {
+        let mut a = app();
+        a.reading.cpu_watts = Some(41.6);
+        let p = power(&a);
+        assert_eq!(figure(&p, "CPU"), "42 W");
+        assert!(figure(&p, "Whole PC").starts_with('~'));
+        assert!(p.stats.iter().all(|s| s.name != "GPU"), "none says");
+        assert_eq!(figure(&cpu(&a), "Power"), "42 W");
+        a.reading.cpu_watts = None;
+        assert!(figure(&cpu(&a), "Power").starts_with('~'));
+    }
+
+    #[test]
+    fn says_which_cards_the_total_leaves_out() {
+        let mut a = app();
+        let card = |luid: &str, watts, built_in| {
+            let adapter = Adapter {
+                luid: luid.into(),
+                name: String::new(),
+                dedicated: 0,
+                shared: 0,
+                bus: Some(1),
+            };
+            let load = AdapterLoad {
+                watts,
+                built_in,
+                ..AdapterLoad::default()
+            };
+            (adapter, load)
+        };
+        for (cards, source) in [
+            (vec![], None),
+            (vec![card("a", None, true)], Some("Part of the CPU")),
+            (vec![card("a", None, false)], Some("Not reported")),
+            (
+                vec![card("a", Some(9.0), false), card("b", None, false)],
+                Some("Partly measured"),
+            ),
+            (
+                vec![card("a", Some(9.0), false), card("b", None, true)],
+                Some("Measured"),
+            ),
+        ] {
+            a.adapters = cards.iter().map(|c| c.0.clone()).collect();
+            a.gpu = Some(GpuLoad {
+                adapters: cards.into_iter().map(|c| (c.0.luid, c.1)).collect(),
+                ..GpuLoad::default()
+            });
+            assert_eq!(fact(&power(&a), "GPU"), source);
+        }
+        a.reading.battery.in_use = true;
+        assert_eq!(fact(&power(&a), "GPU"), Some("Not read on battery"));
     }
 
     #[test]

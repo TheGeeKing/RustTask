@@ -1,6 +1,14 @@
 //! What the window shows, independent of how it is drawn.
 use crate::{perf::*, workers::*};
-use rusttask::{control::*, gpu::*, hardware::*, model::*, settings::Setting, sys::*};
+use rusttask::{
+    control::*,
+    gpu::*,
+    hardware::*,
+    model::*,
+    power::{Estimate, estimate},
+    settings::Setting,
+    sys::*,
+};
 use std::{
     collections::{HashMap, HashSet},
     mem,
@@ -168,6 +176,9 @@ pub struct App {
     pub memory: (u64, u64),
     pub totals: Totals,
     pub gpu: Option<GpuLoad>,
+    gpu_at: Option<Instant>,
+    /// When the window last came up.
+    pub shown_at: Instant,
     pub history: History,
     pub machine: Machine,
     pub reading: Reading,
@@ -209,6 +220,8 @@ impl App {
             memory: memory(),
             totals: totals(),
             gpu: None,
+            gpu_at: None,
+            shown_at: Instant::now(),
             history: History::default(),
             machine: Machine::default(),
             reading: Reading::default(),
@@ -576,6 +589,7 @@ impl App {
                 .collect();
             self.history.push_gpu(&load);
             self.gpu = Some(load);
+            self.gpu_at = Some(Instant::now());
             self.reload();
         }
     }
@@ -589,7 +603,34 @@ impl App {
         if let Some(r) = reading {
             self.history.push_reading(&r);
             self.reading = r;
+            // Graphics cards are not read while the window is hidden, so the sum would be off until
+            // they are again. PCs without GPU counters never have them.
+            let ready = self.gpu_at.is_some_and(|t| t >= self.shown_at)
+                || self.shown_at.elapsed() > Duration::from_secs(5);
+            if self.visible && ready {
+                let watts = self.power().total;
+                self.history.push(Series::Power, Instant::now(), watts);
+            }
         }
+    }
+
+    /// About what the whole PC draws.
+    pub fn power(&self) -> Estimate {
+        let cards = || self.gpu.iter().flat_map(|g| g.adapters.values());
+        let gpu = cards().filter_map(|a| a.watts).reduce(|a, b| a + b);
+        let built_in = cards().filter(|a| a.built_in).flat_map(|a| &a.engines);
+        // Engines such as Copy or Video Decode are small.
+        let built_in = built_in
+            .filter(|(name, _)| *name == "3D" || name.starts_with("Compute"))
+            .fold(0.0, |most: f32, e| most.max(*e.1));
+        estimate(
+            &self.cpu_name,
+            self.cpu,
+            built_in,
+            &self.reading,
+            &self.machine,
+            gpu,
+        )
     }
 
     pub fn take_details(&mut self) {

@@ -1,5 +1,9 @@
-//! What the PC says about the power it draws.
-use crate::sys::wide;
+//! About how much power the PC draws. Windows 10 has no meter for it, so what nothing measures is
+//! estimated.
+use crate::{
+    hardware::{Disk, Machine, Reading},
+    sys::wide,
+};
 use std::{
     ffi::{CStr, c_int, c_void},
     mem, ptr,
@@ -69,6 +73,139 @@ unsafe fn information<T: Default>(level: POWER_INFORMATION_LEVEL) -> Option<T> {
         )
     };
     (status >= 0).then_some(out)
+}
+
+/// Where the power goes, in watts.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Estimate {
+    pub total: f32,
+    /// The battery measured the total.
+    pub total_measured: bool,
+    pub cpu: f32,
+    pub cpu_measured: bool,
+    /// Graphics cards that say what they draw.
+    pub gpu: Option<f32>,
+    /// Everything else, with the losses of the power supply. `None` when
+    /// only the total is known.
+    pub rest: Option<f32>,
+}
+
+/// `load` is in percent, `built_in` that of graphics inside the processor.
+pub fn estimate(
+    cpu_name: &str,
+    load: f32,
+    built_in: f32,
+    reading: &Reading,
+    machine: &Machine,
+    gpu: Option<f32>,
+) -> Estimate {
+    /// What a typical power supply passes on.
+    const EFFICIENCY: f32 = 0.87;
+    let battery = reading.battery;
+    let speed = reading
+        .mhz
+        .filter(|_| machine.base_mhz > 0)
+        .map(|mhz| mhz / machine.base_mhz as f32);
+    // Processor and built-in graphics share one budget, which either can use up.
+    let load = load.max(built_in);
+    let guess = cpu_watts(design_watts(cpu_name, battery.present), load, speed);
+    let cpu = reading.cpu_watts.unwrap_or(guess);
+    let mut out = Estimate {
+        cpu,
+        cpu_measured: reading.cpu_watts.is_some(),
+        gpu,
+        ..Estimate::default()
+    };
+    if let Some(watts) = battery.watts {
+        out.total = watts;
+        out.total_measured = true;
+        // A guess must not exceed what is known to go out.
+        out.cpu = cpu.min(watts);
+        return out;
+    }
+    // Board and fans, or board and screen.
+    let base = if battery.present { 8.0 } else { 20.0 };
+    let disks: f32 = reading.disks.iter().map(disk_watts).sum();
+    let parts = cpu + gpu.unwrap_or(0.0);
+    let modules = &machine.modules;
+    let memory = match modules.form_factor {
+        "DIMM" => 3.0 * modules.used as f32,
+        "SODIMM" => 2.0 * modules.used as f32,
+        // Soldered chips are listed one by one, and take little together.
+        _ => 2.0,
+    };
+    let losses = if battery.in_use { 1.0 } else { EFFICIENCY };
+    out.total = (parts + base + disks + memory) / losses;
+    out.rest = Some(out.total - parts);
+    out
+}
+
+/// `speed` is relative to the base speed.
+fn cpu_watts(design: f32, load: f32, speed: Option<f32>) -> f32 {
+    /// How far processors commonly boost with all cores busy.
+    const USUAL: f32 = 1.15;
+    // A higher clock needs a higher voltage too. The limits are where the voltage stops falling and
+    // where the board stops the boost.
+    let clock = speed.map_or(1.0, |s| (s / USUAL).powi(2).clamp(0.2, 1.25));
+    // The first few busy cores cost the most, as they boost highest.
+    design * (0.15 + 1.1 * (load / 100.0).clamp(0.0, 1.0).sqrt() * clock)
+}
+
+/// Between what a disk draws at rest and at work, by the time it is busy.
+fn disk_watts(d: &Disk) -> f32 {
+    let [idle, busy] = d.watts.unwrap_or(match (d.bus, d.ssd) {
+        ("Virtual", _) => [0.0, 0.0],
+        // It keeps spinning at rest; moving the heads comes on top.
+        (_, Some(false)) => [5.0, 8.0],
+        ("NVMe", _) => [0.5, 6.0],
+        _ => [0.5, 3.0],
+    });
+    idle + (busy - idle) * (d.active / 100.0).clamp(0.0, 1.0)
+}
+
+/// The class of power a processor is designed for, going by the letters in its name.
+fn design_watts(name: &str, laptop: bool) -> f32 {
+    let has = |word: &str| name.contains(word);
+    if has("Threadripper") || has("EPYC") {
+        return 280.0;
+    }
+    if has("Xeon") {
+        return if laptop { 45.0 } else { 150.0 };
+    }
+    // "N100", "i3-N305", "J4125"
+    let small = |w: &str| {
+        let digits = w.strip_prefix(['N', 'J']).unwrap_or_default();
+        digits.len() >= 3 && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    if has("Atom") || name.split([' ', '-']).any(small) {
+        return 10.0;
+    }
+    // "i7-7Y75", "m3-6Y30"
+    let tiny = |w: &str| matches!(w.as_bytes(), [b'0'..=b'9', b'Y', b'0'..=b'9', b'0'..=b'9']);
+    if name.split([' ', '-']).any(tiny) {
+        return 5.0;
+    }
+    if has("Snapdragon") || has("Ryzen AI") {
+        return 28.0;
+    }
+    // "i7-12700K", "5800X" and "155H" start with a number once the family is gone.
+    let model = name.split([' ', '-']).find(|w| {
+        let digits = w.bytes().take_while(u8::is_ascii_digit).count();
+        digits >= 3 && !w.contains("GHz")
+    });
+    let suffix = model.map_or("", |m| m.trim_start_matches(|c: char| c.is_ascii_digit()));
+    match suffix {
+        "Y" => 7.0,
+        "U" | "V" | "G1" | "G4" | "G7" => 15.0,
+        "P" => 28.0,
+        "T" | "GE" => 35.0,
+        "HX" | "HX3D" => 55.0,
+        s if s.starts_with('H') => 45.0,
+        "X" | "XT" | "X3D" => 105.0,
+        s if s.starts_with('K') => 125.0,
+        _ if laptop => 28.0,
+        _ => 65.0,
+    }
 }
 
 /// What graphics cards draw, from the libraries that come with their drivers.
@@ -503,6 +640,32 @@ impl Intel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hardware::Modules;
+
+    #[test]
+    fn processor_names_tell_their_class() {
+        for (name, laptop, watts) in [
+            ("AMD Ryzen 7 5800X 8-Core Processor", false, 105.0),
+            ("AMD Ryzen 7 7800X3D 8-Core Processor", false, 105.0),
+            ("AMD Ryzen 5 5600 6-Core Processor", false, 65.0),
+            ("AMD Ryzen 7 7840HS w/ Radeon 780M Graphics", true, 45.0),
+            ("AMD Ryzen AI 9 HX 370 w/ Radeon 890M", true, 28.0),
+            ("Intel(R) Core(TM) i7-12700KF", false, 125.0),
+            ("Intel(R) Core(TM) i5-7200U CPU @ 2.50GHz", true, 15.0),
+            ("11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz", true, 15.0),
+            ("Intel(R) Core(TM) i7-6700 CPU @ 3.40GHz", false, 65.0),
+            ("Intel(R) Core(TM) Ultra 7 155H", true, 45.0),
+            ("Intel(R) N100", false, 10.0),
+            ("Intel(R) Core(TM) i3-N305", true, 10.0),
+            ("Intel(R) Celeron(R) N4020 CPU @ 1.10GHz", true, 10.0),
+            ("Intel(R) Core(TM) i7-7Y75 CPU @ 1.30GHz", true, 5.0),
+            ("Intel(R) Xeon(R) W-11855M CPU @ 3.20GHz", true, 45.0),
+            ("", false, 65.0),
+            ("", true, 28.0),
+        ] {
+            assert_eq!(design_watts(name, laptop), watts, "{name}");
+        }
+    }
 
     #[test]
     fn a_battery_only_says_what_leaves_it() {
@@ -513,6 +676,111 @@ mod tests {
         assert!(unknown.in_use && unknown.watts.is_none());
         let helping = Battery::new(true, true, minus(5000));
         assert!(!helping.in_use && helping.watts.is_none(), "a weak charger");
+    }
+
+    #[test]
+    fn parts_add_up_to_the_total() {
+        let reading = Reading {
+            cpu_watts: Some(60.0),
+            disks: vec![Disk::default()],
+            ..Reading::default()
+        };
+        let machine = Machine {
+            modules: Modules {
+                used: 2,
+                form_factor: "DIMM",
+                ..Modules::default()
+            },
+            ..Machine::default()
+        };
+        let e = estimate("", 50.0, 0.0, &reading, &machine, Some(100.0));
+        assert!(e.cpu_measured && !e.total_measured);
+        assert_eq!(e.cpu, 60.0);
+        let sum = e.cpu + e.gpu.unwrap_or(0.0) + e.rest.unwrap_or(0.0);
+        assert!((sum - e.total).abs() < 0.01);
+        assert!((210.0..220.0).contains(&e.total), "{}", e.total);
+    }
+
+    #[test]
+    fn the_battery_knows_better_than_the_estimate() {
+        let reading = Reading {
+            battery: Battery::new(false, true, 9000),
+            ..Reading::default()
+        };
+        let e = estimate("i7-7700HQ", 100.0, 0.0, &reading, &Machine::default(), None);
+        assert_eq!((e.total, e.total_measured, e.rest), (9.0, true, None));
+        assert_eq!(e.cpu, 9.0);
+    }
+
+    #[test]
+    fn a_silent_battery_leaves_an_estimate_without_supply_losses() {
+        let total = |plugged_in| {
+            let reading = Reading {
+                battery: Battery::new(plugged_in, !plugged_in, 0),
+                ..Reading::default()
+            };
+            let e = estimate("i7-1165G7", 10.0, 0.0, &reading, &Machine::default(), None);
+            assert!(!e.total_measured);
+            e.total
+        };
+        assert!(total(false) < total(true));
+    }
+
+    #[test]
+    fn soldered_memory_is_not_counted_by_the_chip() {
+        let total = |used| {
+            let machine = Machine {
+                modules: Modules {
+                    used,
+                    form_factor: "Row of chips",
+                    ..Modules::default()
+                },
+                ..Machine::default()
+            };
+            estimate("", 10.0, 0.0, &Reading::default(), &machine, None).total
+        };
+        assert_eq!(total(8), total(2));
+    }
+
+    #[test]
+    fn busy_built_in_graphics_use_the_processors_budget() {
+        let cpu = |built_in, cpu_watts| {
+            let reading = Reading {
+                cpu_watts,
+                ..Reading::default()
+            };
+            estimate("", 10.0, built_in, &reading, &Machine::default(), None).cpu
+        };
+        assert!(cpu(100.0, None) > 2.0 * cpu(0.0, None));
+        assert_eq!(cpu(100.0, Some(20.0)), 20.0, "a meter knows already");
+    }
+
+    #[test]
+    fn a_faster_clock_costs_more_within_limits() {
+        let at = |speed| cpu_watts(100.0, 50.0, speed);
+        assert!(at(Some(0.6)) < at(Some(1.0)) && at(Some(1.0)) < at(Some(1.2)));
+        assert_eq!(at(Some(1.15)), at(None));
+        // Laptops boost to several times their base speed.
+        assert_eq!(at(Some(2.0)), at(Some(4.0)));
+    }
+
+    #[test]
+    fn busy_disks_draw_more() {
+        let disk = |bus, ssd, active| Disk {
+            bus,
+            ssd: Some(ssd),
+            active,
+            ..Disk::default()
+        };
+        assert_eq!(disk_watts(&disk("SATA", false, 0.0)), 5.0);
+        assert_eq!(disk_watts(&disk("SATA", false, 100.0)), 8.0);
+        assert_eq!(disk_watts(&disk("SATA", true, 0.0)), 0.5);
+        assert_eq!(disk_watts(&disk("Virtual", true, 100.0)), 0.0);
+        let known = Disk {
+            watts: Some([1.0, 9.0]),
+            ..disk("NVMe", true, 50.0)
+        };
+        assert_eq!(disk_watts(&known), 5.0);
     }
 
     #[test]

@@ -436,6 +436,7 @@ fn fill_history(a: &mut App) {
     let mut all = vec![
         (Series::Cpu, a.cpu, 0.2, 0.08),
         (Series::Memory, a.memory_percent(), 0.88, 0.002),
+        (Series::Power, a.power().total, 0.6, 0.05),
         (Series::Sent(NET), r.nets[0].sent as f32, 0.5, 0.2),
         (Series::Received(NET), r.nets[0].received as f32, 0.3, 0.15),
     ];
@@ -592,6 +593,7 @@ mod tests {
             [
                 "CPU",
                 "Memory",
+                "Power",
                 "Disk 0 (C:)",
                 "Disk 1 (D:)",
                 "Ethernet",
