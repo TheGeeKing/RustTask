@@ -8,7 +8,13 @@ mod workers;
 
 use app::*;
 use perf::Subject;
-use snaptask::{autostart::Autostart, control::*, settings::Setting, sys::*};
+use snaptask::{
+    autostart::Autostart,
+    control::*,
+    settings::Setting,
+    sys::*,
+    update::{Source, Version},
+};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -75,6 +81,9 @@ const ID_SIGN_OFF: usize = 45;
 const ID_RESOURCE_MONITOR: usize = 46;
 const ID_GRAPH_WHOLE: usize = 47;
 const ID_GRAPH_CORES: usize = 48;
+const ID_AUTO_UPDATE: usize = 55;
+const ID_UPDATE: usize = 56;
+const ID_RESTART: usize = 57;
 /// The first update speed, priority and processor; the others follow.
 const ID_SPEED: usize = 50;
 const ID_PRIORITY: usize = 60;
@@ -114,6 +123,10 @@ thread_local! {
     static UPDATING: Cell<bool> = const { Cell::new(false) };
     static PLACED: Cell<bool> = const { Cell::new(false) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    /// Start the program again once this copy has let go of its window and its name.
+    static RESTART: Cell<bool> = const { Cell::new(false) };
+    /// Marks this copy as the running one.
+    static RUNNING: Cell<HANDLE> = const { Cell::new(ptr::null_mut()) };
 }
 
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -874,6 +887,12 @@ fn enabled(on: bool) -> MENU_ITEM_FLAGS {
     if on { MF_ENABLED } else { MF_GRAYED }
 }
 
+/// What the menus offer once a newer version is in place.
+fn restart_text() -> Option<String> {
+    let version = with_app(|a| *lock(&a.workers.shared.update)).flatten()?;
+    Some(format!("Restart to switch to {version}"))
+}
+
 /// Opens one of the menus of the menu bar below its title.
 fn open_menu(c: Controls, which: usize) {
     let mut r = RECT::default();
@@ -884,6 +903,8 @@ fn open_menu(c: Controls, which: usize) {
     else {
         return;
     };
+    let check = format!("Check for updates\tv{}", Version::current());
+    let restart = restart_text();
     let items = match which {
         0 => vec![
             Command(ID_RUN, "Run new task", MF_ENABLED),
@@ -907,6 +928,16 @@ fn open_menu(c: Controls, which: usize) {
                 "Start with Windows",
                 checked(Autostart::default().is_on()),
             ),
+            Line,
+            Command(
+                ID_AUTO_UPDATE,
+                "Update automatically",
+                checked(updates_itself()) | enabled(Source::official().is_some()),
+            ),
+            match &restart {
+                Some(text) => Command(ID_RESTART, text, MF_ENABLED),
+                None => Command(ID_UPDATE, &check, enabled(Source::official().is_some())),
+            },
         ],
         _ => vec![
             Command(ID_REFRESH, "Refresh now\tF5", MF_ENABLED),
@@ -1701,6 +1732,16 @@ fn on_command(c: Controls, w: WPARAM) {
         (ID_LOCATE, _) => open_location(c.window),
         (ID_SHOW, _) => show_window(c),
         (ID_AUTOSTART, _) => toggle_autostart(c),
+        (ID_AUTO_UPDATE, _) => Setting::AutoUpdate.save(u32::from(!updates_itself())),
+        (ID_UPDATE, _) => {
+            show_notice("Checking for updates…".into());
+            with_app(|a| a.workers.check_for_updates());
+        }
+        (ID_RESTART, _) => {
+            RESTART.set(true);
+            // SAFETY: live window of this thread.
+            unsafe { DestroyWindow(c.window) };
+        }
         // SAFETY: live window of this thread.
         (ID_EXIT, _) => unsafe {
             DestroyWindow(c.window);
@@ -1778,15 +1819,14 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                     GetCursorPos(&mut at);
                     SetForegroundWindow(window);
                 }
-                popup(
-                    window,
-                    &[
-                        Command(ID_SHOW, "Show SnapTask", MF_ENABLED),
-                        Command(ID_AUTOSTART, "Start with Windows", startup),
-                        Command(ID_EXIT, "Exit", MF_ENABLED),
-                    ],
-                    at,
-                );
+                let restart = restart_text();
+                let mut items = vec![
+                    Command(ID_SHOW, "Show SnapTask", MF_ENABLED),
+                    Command(ID_AUTOSTART, "Start with Windows", startup),
+                ];
+                items.extend(restart.iter().map(|t| Command(ID_RESTART, t, MF_ENABLED)));
+                items.push(Command(ID_EXIT, "Exit", MF_ENABLED));
+                popup(window, &items, at);
             }
             _ => {}
         },
@@ -1986,11 +2026,22 @@ fn age_ms() -> f64 {
     (ticks(t[4]) - ticks(t[0])) as f64 / 1e4
 }
 
+/// Starts the program file again, which an update may have replaced.
+fn start_again() {
+    // SAFETY: the handle is ours; without it, the new copy counts as the only one.
+    unsafe { CloseHandle(RUNNING.get()) };
+    let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn());
+    if let Err(e) = started {
+        let text = format!("SnapTask couldn't start again: {e}");
+        message_box(ptr::null_mut(), &text, MB_ICONWARNING);
+    }
+}
+
 /// Hands over to a running copy, if there is one. A hidden start leaves its window alone.
 fn reveal_running_copy(hidden: bool) -> bool {
-    // SAFETY: NUL-terminated names; the mutex is meant to live until the process ends.
+    // SAFETY: NUL-terminated names; the mutex lives until the process ends or starts itself again.
     unsafe {
-        CreateMutexW(ptr::null(), 0, wide(INSTANCE).as_ptr());
+        RUNNING.set(CreateMutexW(ptr::null(), 0, wide(INSTANCE).as_ptr()));
         if GetLastError() != ERROR_ALREADY_EXISTS {
             return false;
         }
@@ -2117,5 +2168,8 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+    if RESTART.get() {
+        start_again();
     }
 }

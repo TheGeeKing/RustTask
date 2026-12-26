@@ -11,3 +11,4 @@ mod pdh;
 pub mod settings;
 pub mod startup;
 pub mod sys;
+pub mod update;

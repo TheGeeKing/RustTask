@@ -1,6 +1,6 @@
 # SnapTask
 
-A task manager for Windows that opens almost instantly, even on a busy machine. Native Win32, written in Rust, with one dependency (`windows-sys`).
+A task manager for Windows that opens almost instantly, even on a busy machine. Native Win32, written in Rust, with two dependencies (`windows-sys`, and `minisign-verify` for updates).
 
 ## Features
 
@@ -16,6 +16,17 @@ A task manager for Windows that opens almost instantly, even on a busy machine. 
 - Choice of update speed, always on top, hide when minimized
 - Global hotkey, tray icon and an optional "Start with Windows"
 - Follows the Windows light or dark setting
+- Updates itself from signed releases
+
+## Updates
+
+Once a day, SnapTask asks GitHub for the latest release. It installs a newer one only if its [minisign](https://jedisct1.github.io/minisign/) signature matches the key built into the program, and switches to it at the next start. Options > Update automatically turns this off; Options > Check for updates looks right away. Debug builds never update.
+
+To check a download yourself:
+
+```powershell
+minisign -V -p minisign.pub -m snaptask.exe
+```
 
 ## Build
 
@@ -49,6 +60,7 @@ Closing the window keeps SnapTask in the tray. Right-click its icon to exit.
 - There is no network column, startup impact or app history: Windows only gives those to administrators.
 - Without administrator rights, the user names of system processes stay empty.
 - Startup entries of Microsoft Store apps are not listed.
+- An update needs write access to the folder SnapTask is in. In Program Files, that means running it as administrator.
 
 ## Options
 
