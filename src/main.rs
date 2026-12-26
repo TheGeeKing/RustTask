@@ -473,16 +473,16 @@ fn go_to_details(c: Controls) {
 fn end_selected(tree: bool) {
     let Some(c) = CONTROLS.get() else { return };
     // The list keeps refreshing behind the question, so the targets are fixed here.
-    let targets: Vec<(Key, String)> = with_app(|a| {
+    let (own_tree, targets): (bool, Vec<(Key, String)>) = with_app(|a| {
         let all = a.selected_tree();
         let wanted = if tree { all.len() } else { 1 };
         // SAFETY: takes no arguments.
         let me = unsafe { GetCurrentProcessId() };
-        all.iter()
-            .take(wanted)
-            .filter(|p| p.key.pid != me)
-            .map(|p| (p.key, p.name.clone()))
-            .collect()
+        let targets = all.iter().take(wanted).filter(|p| p.key.pid != me);
+        (
+            all.first().is_some_and(|p| p.key.pid == me),
+            targets.map(|p| (p.key, p.name.clone())).collect(),
+        )
     })
     .unwrap_or_default();
     if targets.is_empty() {
@@ -518,9 +518,13 @@ fn end_selected(tree: bool) {
         if counts.len() > 8 {
             list.push(format!("    and {} other programs", counts.len() - 8));
         }
+        let what = if own_tree {
+            "everything RustTask started".to_string()
+        } else {
+            format!("{name} (PID {}) and everything it started", root.pid)
+        };
         let q = format!(
-            "End {name} (PID {}) and everything it started, {} processes in all?\n\n{}\n\nUnsaved work in them will be lost.",
-            root.pid,
+            "End {what}, {} processes in all?\n\n{}\n\nUnsaved work in them will be lost.",
             targets.len(),
             list.join("\n"),
         );
@@ -667,6 +671,12 @@ fn dump_selected() {
     else {
         return;
     };
+    // A program that dumps itself can lock up.
+    // SAFETY: takes no arguments.
+    if key.pid == unsafe { GetCurrentProcessId() } {
+        show_notice("RustTask can't create a dump of itself.".into());
+        return;
+    }
     show_notice(format!("Writing the memory of {name} to a file…"));
     with_app(|a| {
         a.workers.run(move || match create_dump(key, &name) {
