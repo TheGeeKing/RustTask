@@ -13,7 +13,7 @@ pub fn dark() -> Option<bool> {
     if !cfg!(debug_assertions) {
         return None;
     }
-    match std::env::var("RUSTTASK_MOCK").ok()?.as_str() {
+    match std::env::var("RUSTTASK_MOCK").ok()?.to_lowercase().as_str() {
         "dark" => Some(true),
         "light" => Some(false),
         _ => None,

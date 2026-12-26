@@ -388,8 +388,8 @@ fn secondary_action(c: Controls) {
     }
 }
 
-/// Whether the lists are invented. Their services, sessions and startup entries may share a name
-/// with real ones, which must stay as they are.
+/// Whether the lists are invented, in which case nothing may change: services, sessions and startup
+/// entries can share a name with real ones, and "Start with Windows" belongs to the installed copy too.
 fn refuse_mock() -> bool {
     if mock::is_on() {
         show_notice("This is mock data, so nothing was changed.".into());
@@ -479,6 +479,9 @@ fn go_to_details(c: Controls) {
 
 /// Asks, then ends the selected process, with everything below it if `tree`.
 fn end_selected(tree: bool) {
+    if refuse_mock() {
+        return;
+    }
     let Some(c) = CONTROLS.get() else { return };
     // The list keeps refreshing behind the question, so the targets are fixed here.
     let (own_tree, targets): (bool, Vec<(Key, String)>) = with_app(|a| {
@@ -1139,6 +1142,9 @@ fn point(l: LPARAM) -> POINT {
 }
 
 fn toggle_autostart(c: Controls) {
+    if refuse_mock() {
+        return;
+    }
     let entry = Autostart::default();
     if let Err(e) = entry.set(!entry.is_on()) {
         let text = format!("Couldn't change the startup setting: {e}");
