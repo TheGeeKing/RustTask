@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn switch_round_trips() {
-        const KEY: &str = "Software\\SnapTaskSwitchTest";
+        const KEY: &str = "Software\\RustTaskSwitchTest";
         assert!(is_enabled(HKEY_CURRENT_USER, KEY, "App"));
         write_switch(HKEY_CURRENT_USER, KEY, "App", false).expect("off");
         let off = is_enabled(HKEY_CURRENT_USER, KEY, "App");

@@ -1,6 +1,6 @@
 //! Updates: finds a newer release, checks who signed it, and swaps the program file.
 //!
-//! Each release carries `snaptask.exe` and `snaptask.exe.minisig`. The signature file is small and
+//! Each release carries `rusttask.exe` and `rusttask.exe.minisig`. The signature file is small and
 //! its signed comment names the version, so it doubles as the "is there something new?" answer.
 use crate::sys::wide;
 use minisign_verify::{PublicKey, Signature};
@@ -14,10 +14,10 @@ use std::{
 };
 use windows_sys::Win32::Networking::WinHttp::*;
 
-const RELEASES: &str = "https://github.com/TheGeeKing/snaptask/releases";
+const RELEASES: &str = "https://github.com/TheGeeKing/rusttask/releases";
 /// The key releases are signed with. Installed copies trust no other.
 const KEY: &str = include_str!("../minisign.pub");
-const PRODUCT: &str = "snaptask";
+const PRODUCT: &str = "rusttask";
 
 const SIGNATURE_LIMIT: usize = 16 << 10;
 const PROGRAM_LIMIT: usize = 64 << 20;
@@ -235,7 +235,7 @@ fn fetch(url: &str, limit: usize) -> Result<Vec<u8>, Error> {
         Some((host, port)) => (host, port.parse().map_err(|_| Error::Malformed)?),
         None => (host, if secure { 443 } else { 80 }),
     };
-    let agent = wide(concat!("SnapTask/", env!("CARGO_PKG_VERSION")));
+    let agent = wide(concat!("RustTask/", env!("CARGO_PKG_VERSION")));
     let (host, path) = (wide(host), wide(&format!("/{path}")));
     // SAFETY: NUL-terminated strings and buffers of the sizes given, all outliving the calls. The
     // handles are dropped in reverse order, children first. WinHTTP follows redirects on its own,

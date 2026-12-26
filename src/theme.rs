@@ -1,6 +1,6 @@
 //! Colors, fonts and drawing helpers for the light and dark themes.
 use crate::perf::Subject;
-use snaptask::sys::wide;
+use rusttask::sys::wide;
 use std::{mem, ptr};
 use windows_sys::Win32::{
     Foundation::*,

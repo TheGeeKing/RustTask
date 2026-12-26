@@ -1,4 +1,4 @@
-# SnapTask
+# RustTask
 
 A task manager for Windows that opens almost instantly, even on a busy machine. Native Win32, written in Rust, with two dependencies (`windows-sys`, and `minisign-verify` for updates).
 
@@ -20,12 +20,12 @@ A task manager for Windows that opens almost instantly, even on a busy machine. 
 
 ## Updates
 
-Once a day, SnapTask asks GitHub for the latest release. It installs a newer one only if its [minisign](https://jedisct1.github.io/minisign/) signature matches the key built into the program, and switches to it at the next start. Options > Update automatically turns this off; Options > Check for updates looks right away. Debug builds never update.
+Once a day, RustTask asks GitHub for the latest release. It installs a newer one only if its [minisign](https://jedisct1.github.io/minisign/) signature matches the key built into the program, and switches to it at the next start. Options > Update automatically turns this off; Options > Check for updates looks right away. Debug builds never update.
 
 To check a download yourself:
 
 ```powershell
-minisign -V -p minisign.pub -m snaptask.exe
+minisign -V -p minisign.pub -m rusttask.exe
 ```
 
 ## Build
@@ -51,16 +51,16 @@ Run the tests with `cargo test`. They only end processes they started themselves
 | Del / Shift+Del | End task / end tree |
 | Esc | Clear the search, then hide |
 
-Closing the window keeps SnapTask in the tray. Right-click its icon to exit.
+Closing the window keeps RustTask in the tray. Right-click its icon to exit.
 
 ## Limits
 
-- Most services, elevated processes and all-user startup entries need SnapTask to run as administrator.
+- Most services, elevated processes and all-user startup entries need RustTask to run as administrator.
 - I/O counts everything a process reads and writes, not only disk.
 - There is no network column, startup impact or app history: Windows only gives those to administrators.
 - Without administrator rights, the user names of system processes stay empty.
 - Startup entries of Microsoft Store apps are not listed.
-- An update needs write access to the folder SnapTask is in. In Program Files, that means running it as administrator.
+- An update needs write access to the folder RustTask is in. In Program Files, that means running it as administrator.
 
 ## Options
 

@@ -1,5 +1,5 @@
 //! Runs against the real system; only ends processes it started itself.
-use snaptask::{
+use rusttask::{
     control::*,
     gpu::GpuMonitor,
     hardware::{HardwareMonitor, Machine},
@@ -119,14 +119,14 @@ fn reads_services_and_gpu() {
             load.total,
             load.by_pid.len()
         );
-        println!("{:#?}", snaptask::gpu::adapters());
+        println!("{:#?}", rusttask::gpu::adapters());
         assert!((0.0..=100.0).contains(&load.total));
     }
 }
 
 #[test]
 fn reads_startup_entries_and_file_details() {
-    let entries = snaptask::startup::list();
+    let entries = rusttask::startup::list();
     let ids: std::collections::HashSet<String> = entries.iter().map(|e| e.id()).collect();
     assert_eq!(ids.len(), entries.len());
     let (description, company) =
@@ -177,7 +177,7 @@ fn changes_and_dumps_a_process() {
     set_affinity(p.key, 1).expect("own child");
     assert_eq!(affinity(p.key), Some((1, all)));
 
-    let dump = create_dump(p.key, "snaptask-live-test.exe").expect("own child");
+    let dump = create_dump(p.key, "rusttask-live-test.exe").expect("own child");
     let head = std::fs::read(&dump).expect("dump written");
     std::fs::remove_file(&dump).expect("dump removed");
     assert!(head.starts_with(b"MDMP"));

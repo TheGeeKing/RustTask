@@ -1,5 +1,5 @@
 //! Background threads. Each leaves its latest result in [`Shared`] and pokes the window.
-use snaptask::{
+use rusttask::{
     control::*,
     gpu::*,
     hardware::*,
@@ -183,7 +183,7 @@ impl Workers {
                 Ok(()) => format!("Asked {name} to {verb}."),
                 Err(e) if e.raw_os_error() == Some(5) => {
                     format!(
-                        "Couldn't {verb} {name}: access denied (try running SnapTask as administrator)."
+                        "Couldn't {verb} {name}: access denied (try running RustTask as administrator)."
                     )
                 }
                 Err(e) => format!("Couldn't {verb} {name}: {e}"),
@@ -344,7 +344,7 @@ fn file_loop(window: isize, shared: &Shared, rx: &Receiver<Request>) {
     }
 }
 
-/// Whether the user lets SnapTask update itself.
+/// Whether the user lets RustTask update itself.
 pub fn updates_itself() -> bool {
     Setting::AutoUpdate.load() != Some(0)
 }
@@ -360,7 +360,7 @@ fn update_loop(window: isize, shared: &Shared, rx: &Receiver<()>) {
         notify(window, WM_ANSWER);
     };
     if update::clean_up(&exe) {
-        say(format!("SnapTask was updated to {}.", Version::current()));
+        say(format!("RustTask was updated to {}.", Version::current()));
     }
     let mut pause = FIRST_UPDATE_CHECK;
     loop {
@@ -386,15 +386,15 @@ fn update_loop(window: isize, shared: &Shared, rx: &Receiver<()>) {
             Ok(Some(version)) => {
                 *lock(&shared.update) = Some(version);
                 say(format!(
-                    "SnapTask {version} is installed. Restart it from the Options menu to switch."
+                    "RustTask {version} is installed. Restart it from the Options menu to switch."
                 ));
                 return;
             }
             Ok(None) if asked => say(format!(
-                "SnapTask {} is the latest version.",
+                "RustTask {} is the latest version.",
                 Version::current()
             )),
-            Err(e) if asked => say(format!("Couldn't update SnapTask: {e}.")),
+            Err(e) if asked => say(format!("Couldn't update RustTask: {e}.")),
             // Nobody asked, so a failure is not worth a message; the next check is a day away.
             Ok(None) | Err(_) => {}
         }

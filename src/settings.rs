@@ -4,9 +4,9 @@ use windows_sys::Win32::System::Registry::*;
 
 // A debug build must not change the settings of an installed copy.
 const KEY: &str = if cfg!(debug_assertions) {
-    "Software\\SnapTaskDev"
+    "Software\\RustTaskDev"
 } else {
-    "Software\\SnapTask"
+    "Software\\RustTask"
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

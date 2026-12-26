@@ -4,7 +4,7 @@ use crate::{
     perf::{self, Chart, Mark, Page, Subject},
     theme::{self, Theme},
 };
-use snaptask::model::*;
+use rusttask::model::*;
 use std::ptr;
 use windows_sys::Win32::{
     Foundation::*,

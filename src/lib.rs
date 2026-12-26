@@ -1,6 +1,6 @@
-//! Data collection and process-tree logic behind the SnapTask window.
+//! Data collection and process-tree logic behind the RustTask window.
 #[cfg(not(all(windows, target_pointer_width = "64")))]
-compile_error!("SnapTask supports 64-bit Windows only");
+compile_error!("RustTask supports 64-bit Windows only");
 
 pub mod autostart;
 pub mod control;

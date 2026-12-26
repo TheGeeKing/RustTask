@@ -75,8 +75,8 @@ jobs:
       - run: cargo build --release --locked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: snaptask
-          path: target/release/snaptask.exe
+          name: rusttask
+          path: target/release/rusttask.exe
           if-no-files-found: error
 
   # Apart from the build, so that no dependency's code runs near the key.
@@ -96,7 +96,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: snaptask
+          name: rusttask
           path: dist
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq minisign
       - name: Sign
@@ -110,15 +110,15 @@ jobs:
           # Secrets pasted on Windows carry carriage returns, which minisign refuses.
           printf '%s\n' "$UPDATE_KEY" | tr -d '\r' > "$RUNNER_TEMP/key"
           # The updater reads the version from this signed comment.
-          minisign -S -s "$RUNNER_TEMP/key" -m snaptask.exe \
-            -c "SnapTask release" -t "snaptask ${TAG#v}"
+          minisign -S -s "$RUNNER_TEMP/key" -m rusttask.exe \
+            -c "RustTask release" -t "rusttask ${TAG#v}"
       # The key in the repository is the one built into the program.
       - name: Check the signature like a user would
-        run: minisign -V -p minisign.pub -m dist/snaptask.exe
+        run: minisign -V -p minisign.pub -m dist/rusttask.exe
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release upload "$TAG" dist/snaptask.exe dist/snaptask.exe.minisig --clobber
+          gh release upload "$TAG" dist/rusttask.exe dist/rusttask.exe.minisig --clobber
           gh release edit "$TAG" --draft=false

@@ -2,7 +2,7 @@
 
 1. Commits on `main` follow [Conventional Commits](https://www.conventionalcommits.org). [release-please](https://github.com/googleapis/release-please) keeps a pull request open with the next version and the changelog they add up to: `fix` raises the last number, `feat` and breaking changes the middle one until 1.0.
 2. Merging that pull request tags the version and drafts a release.
-3. The release workflow builds `snaptask.exe`, signs it with [minisign](https://jedisct1.github.io/minisign/), checks the signature against `minisign.pub` and publishes the release. If a step fails, the release stays a draft and nobody is offered it. Fix the cause and run the workflow by hand with the tag.
+3. The release workflow builds `rusttask.exe`, signs it with [minisign](https://jedisct1.github.io/minisign/), checks the signature against `minisign.pub` and publishes the release. If a step fails, the release stays a draft and nobody is offered it. Fix the cause and run the workflow by hand with the tag.
 
 ## Setting up, once
 
@@ -11,8 +11,8 @@ The key pair exists: `minisign.pub` is built into the program, and the private k
 To make a new pair anyway, with minisign from `winget install jedisct1.minisign` and after moving the old files away:
 
 ```powershell
-minisign -G -E -W -p minisign.pub -s "$HOME\snaptask-update.key"
-Get-Content "$HOME\snaptask-update.key" | gh secret set UPDATE_KEY
+minisign -G -E -W -p minisign.pub -s "$HOME\rusttask-update.key"
+Get-Content "$HOME\rusttask-update.key" | gh secret set UPDATE_KEY
 ```
 
 `-E` makes a key every minisign version can check, and `-W` leaves out the password, so one secret is enough.
@@ -21,4 +21,4 @@ In the repository settings, under Actions > General, turn on "Allow GitHub Actio
 
 ## Renaming
 
-Installed copies look for `snaptask.exe` and `snaptask.exe.minisig` in this repository's releases, and for a signed comment that reads `snaptask <version>`. After the first release, a rename has to keep publishing those as well.
+Installed copies look for `rusttask.exe` and `rusttask.exe.minisig` in this repository's releases, and for a signed comment that reads `rusttask <version>`. After the first release, a rename has to keep publishing those as well.
