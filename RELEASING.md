@@ -2,7 +2,7 @@
 
 1. Commits on `main` follow [Conventional Commits](https://www.conventionalcommits.org). [release-please](https://github.com/googleapis/release-please) keeps a pull request open with the next version and the changelog they add up to: `fix` raises the last number, `feat` the middle one and breaking changes the first. To choose the version yourself, end a commit message with `Release-As: x.y.z`.
 2. Merging that pull request tags the version and drafts a release.
-3. The release workflow builds `rusttask.exe`, signs it with [minisign](https://jedisct1.github.io/minisign/), checks the signature against `minisign.pub` and publishes the release. If a step fails, the release stays a draft and nobody is offered it. Fix the cause and run the workflow by hand with the tag.
+3. The release workflow builds `rusttask.exe`, signs it with [minisign](https://jedisct1.github.io/minisign/), checks the signature against `minisign.pub` and publishes the release. If a step fails, the release stays a draft and nobody is offered it. If the cause is outside the code, such as a missing secret, fix it and run the workflow by hand with the tag. If it is in the code, fix it on `main` and release the next version: a tag keeps the code it was made from.
 
 ## Setting up, once
 
