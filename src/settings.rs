@@ -2,12 +2,18 @@
 use crate::{autostart::read, sys::wide};
 use windows_sys::Win32::System::Registry::*;
 
-// A debug build must not change the settings of an installed copy.
-const KEY: &str = if cfg!(debug_assertions) {
-    "Software\\RustTaskDev"
-} else {
-    "Software\\RustTask"
-};
+const KEY: &str = "Software\\RustTask";
+
+/// A name of this copy's own. A debug build shares none with an installed copy, and
+/// `RUSTTASK_TEST` sets a copy under test apart from both.
+pub fn own_name(name: &str) -> String {
+    if cfg!(debug_assertions) {
+        let test = std::env::var("RUSTTASK_TEST").unwrap_or_default();
+        format!("{name}Dev{test}")
+    } else {
+        name.to_string()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
@@ -35,7 +41,12 @@ impl Setting {
     }
 
     pub fn load(self) -> Option<u32> {
-        let bytes = read(HKEY_CURRENT_USER, KEY, self.name(), RRF_RT_REG_DWORD)?;
+        let bytes = read(
+            HKEY_CURRENT_USER,
+            &own_name(KEY),
+            self.name(),
+            RRF_RT_REG_DWORD,
+        )?;
         Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?))
     }
 
@@ -45,7 +56,7 @@ impl Setting {
         unsafe {
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
-                wide(KEY).as_ptr(),
+                wide(&own_name(KEY)).as_ptr(),
                 wide(self.name()).as_ptr(),
                 REG_DWORD,
                 (&raw const value).cast(),

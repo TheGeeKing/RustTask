@@ -108,6 +108,13 @@ pub struct Source {
 impl Source {
     /// The official releases. `None` when this build can't be replaced by one of them.
     pub fn official() -> Option<Self> {
+        #[cfg(debug_assertions)]
+        if let (Ok(base), Ok(key)) = (
+            std::env::var("RUSTTASK_TEST_RELEASES"),
+            std::env::var("RUSTTASK_TEST_KEY"),
+        ) {
+            return Self::new(&base, &key).ok();
+        }
         // Releases are x64 only, and a debug build should not turn into a release.
         if cfg!(debug_assertions) || !cfg!(target_arch = "x86_64") {
             return None;

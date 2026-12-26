@@ -11,7 +11,7 @@ use perf::Subject;
 use rusttask::{
     autostart::Autostart,
     control::*,
-    settings::Setting,
+    settings::{Setting, own_name},
     sys::*,
     update::{Source, Version},
 };
@@ -33,17 +33,9 @@ use windows_sys::Win32::{
 };
 use workers::*;
 
-// A debug build runs beside an installed copy instead of handing over to it.
-const CLASS: &str = if cfg!(debug_assertions) {
-    "RustTaskWindowDev"
-} else {
-    "RustTaskWindow"
-};
-const INSTANCE: &str = if cfg!(debug_assertions) {
-    "RustTaskSingleInstanceDev"
-} else {
-    "RustTaskSingleInstance"
-};
+// Used through `own_name`: a debug build runs beside an installed copy instead of handing over to it.
+const CLASS: &str = "RustTaskWindow";
+const INSTANCE: &str = "RustTaskSingleInstance";
 const PERFORMANCE_CLASS: &str = "RustTaskPerformance";
 const WM_TRAY: u32 = WM_APP + 10;
 /// Sent by a second launch: show the window that already runs.
@@ -2051,7 +2043,11 @@ fn start_again() {
 fn reveal_running_copy(hidden: bool) -> bool {
     // SAFETY: NUL-terminated names; the mutex lives until the process ends or starts itself again.
     unsafe {
-        RUNNING.set(CreateMutexW(ptr::null(), 0, wide(INSTANCE).as_ptr()));
+        RUNNING.set(CreateMutexW(
+            ptr::null(),
+            0,
+            wide(&own_name(INSTANCE)).as_ptr(),
+        ));
         if GetLastError() != ERROR_ALREADY_EXISTS {
             return false;
         }
@@ -2059,7 +2055,7 @@ fn reveal_running_copy(hidden: bool) -> bool {
             return true;
         }
         for _ in 0..20 {
-            let other = FindWindowW(wide(CLASS).as_ptr(), ptr::null());
+            let other = FindWindowW(wide(&own_name(CLASS)).as_ptr(), ptr::null());
             if !other.is_null() {
                 AllowSetForegroundWindow(ASFW_ANY);
                 return PostMessageW(other, WM_REVEAL, 0, 0) != 0;
@@ -2087,7 +2083,7 @@ fn main() {
         InitCommonControlsEx(&controls);
         TASKBAR_CREATED.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
 
-        let class_name = wide(CLASS);
+        let class_name = wide(&own_name(CLASS));
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
