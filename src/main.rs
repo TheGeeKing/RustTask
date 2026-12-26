@@ -2109,8 +2109,14 @@ fn main() {
         };
         RegisterClassW(&page);
         let dpi = GetDpiForSystem() as i32;
+        // Windows sometimes ignores a hidden window that asks for this later.
+        let on_top = if is_on(Setting::AlwaysOnTop) {
+            WS_EX_TOPMOST
+        } else {
+            0
+        };
         let window = CreateWindowExW(
-            WS_EX_CONTROLPARENT,
+            WS_EX_CONTROLPARENT | on_top,
             class_name.as_ptr(),
             wide("RustTask").as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -2152,9 +2158,6 @@ fn main() {
         CONTROLS.set(Some(c));
         apply_theme(c);
         switch_tab(c, Tab::Processes);
-        if is_on(Setting::AlwaysOnTop) {
-            keep_on_top(window, true);
-        }
         if hidden {
             with_app(|a| a.workers.set_pace(false, a.pace()));
         } else {
