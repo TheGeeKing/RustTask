@@ -15,7 +15,7 @@ use std::{
 use windows_sys::Win32::Networking::WinHttp::*;
 
 const RELEASES: &str = "https://github.com/TheGeeKing/snaptask/releases";
-/// The key releases are signed with. Holds only a comment until the first one is made.
+/// The key releases are signed with. Installed copies trust no other.
 const KEY: &str = include_str!("../minisign.pub");
 const PRODUCT: &str = "snaptask";
 
@@ -325,6 +325,11 @@ mod tests {
         ] {
             assert!(v(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_built_in_key_is_usable() {
+        assert!(Source::new(RELEASES, KEY).is_ok());
     }
 
     #[test]
