@@ -4,52 +4,54 @@ use std::collections::{HashMap, HashSet};
 
 /// Programs that start others on the user's or the system's behalf. Nesting under them would put
 /// nearly everything in one group, and "end tree" on them would take every open app along.
-const LAUNCHERS: [&str; 10] = [
+const LAUNCHERS: [&str; 11] = [
     "system",
     "smss.exe",
     "csrss.exe",
     "wininit.exe",
     "winlogon.exe",
     "services.exe",
+    "svchost.exe",
     "explorer.exe",
     "userinit.exe",
     "microsoft.cmdpal.ui.exe",
     "powertoys.powerlauncher.exe",
 ];
 
+/// Parts of Windows itself, which get a heading of their own.
+const WINDOWS: [&str; 17] = [
+    "system",
+    "secure system",
+    "registry",
+    "memory compression",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "services.exe",
+    "lsass.exe",
+    "lsaiso.exe",
+    "svchost.exe",
+    "fontdrvhost.exe",
+    "dwm.exe",
+    "sihost.exe",
+    "taskhostw.exe",
+    "explorer.exe",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Column {
     Name,
+    Status,
+    User,
+    Engine,
+    Description,
     Pid,
     Cpu,
     Memory,
     Io,
     Gpu,
     Threads,
-}
-
-impl Column {
-    pub const ALL: [Self; 7] = [
-        Self::Name,
-        Self::Pid,
-        Self::Cpu,
-        Self::Memory,
-        Self::Io,
-        Self::Gpu,
-        Self::Threads,
-    ];
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Name => "Name",
-            Self::Pid => "PID",
-            Self::Cpu => "CPU",
-            Self::Memory => "Memory",
-            Self::Io => "I/O",
-            Self::Gpu => "GPU",
-            Self::Threads => "Threads",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -62,7 +64,7 @@ pub struct Usage {
 }
 
 impl Usage {
-    fn add(&mut self, o: Self) {
+    pub fn add(&mut self, o: Self) {
         self.cpu = (self.cpu + o.cpu).min(100.0);
         self.memory += o.memory;
         self.io += o.io;
@@ -81,6 +83,8 @@ pub struct Row {
     pub expanded: bool,
     /// The whole group's usage while collapsed, the process's own otherwise.
     pub usage: Usage,
+    /// `usage` covers the processes below, too.
+    pub whole_group: bool,
 }
 
 /// One line of the list.
@@ -102,21 +106,35 @@ impl Line {
 /// What is known about processes beyond the snapshot; all of it may arrive later.
 #[derive(Default)]
 pub struct Extra {
-    pub gpu: HashMap<u32, f32>,
-    pub services: HashMap<u32, Vec<String>>,
+    /// Load in percent, and the engine behind it, such as "GPU 0 - 3D".
+    pub gpu: HashMap<u32, (f32, String)>,
+    /// Short and display names.
+    pub services: HashMap<u32, Vec<(String, String)>>,
     /// Descriptions from the program files, such as "Windows Explorer".
     pub titles: HashMap<Key, String>,
     /// PIDs with a window.
     pub apps: HashSet<u32>,
+    /// PIDs whose window stopped answering.
+    pub hung: HashSet<u32>,
+    pub users: HashMap<Key, String>,
 }
 
 pub struct View<'a> {
-    /// Trees under "Apps" and "Background processes", instead of one flat list.
+    /// Trees of processes, instead of one flat list.
     pub grouped: bool,
+    /// Trees sit under "Apps", "Background processes" and "Windows processes".
+    pub by_type: bool,
     pub expanded: &'a HashSet<Key>,
     pub search: &'a str,
     pub sort: Column,
     pub descending: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    App,
+    Background,
+    Windows,
 }
 
 /// Processes linked to the parent that started them.
@@ -134,6 +152,12 @@ pub struct Forest {
     below: Vec<usize>,
     /// The process or something below it has a window.
     app: Vec<bool>,
+    /// The same for a window that stopped answering.
+    hung: Vec<bool>,
+    users: Vec<String>,
+    own_engine: Vec<String>,
+    /// The engine of the busiest process in the group.
+    total_engine: Vec<String>,
 }
 
 impl Forest {
@@ -163,7 +187,7 @@ impl Forest {
                 cpu: p.cpu,
                 memory: p.memory,
                 io: p.io,
-                gpu: extra.gpu.get(&p.key.pid).copied().unwrap_or(0.0),
+                gpu: extra.gpu.get(&p.key.pid).map_or(0.0, |g| g.0),
                 threads: p.threads,
             })
             .collect();
@@ -173,15 +197,45 @@ impl Forest {
             .iter()
             .map(|p| extra.apps.contains(&p.key.pid))
             .collect();
+        let mut hung: Vec<bool> = procs
+            .iter()
+            .map(|p| extra.hung.contains(&p.key.pid))
+            .collect();
+        let own_engine: Vec<String> = procs
+            .iter()
+            .map(|p| extra.gpu.get(&p.key.pid).map(|g| g.1.clone()))
+            .map(Option::unwrap_or_default)
+            .collect();
+        let mut total_engine = own_engine.clone();
+        let mut busiest: Vec<f32> = own.iter().map(|u| u.gpu).collect();
         for i in (0..n).rev() {
             for &c in &children[i] {
+                if busiest[c] > busiest[i] {
+                    busiest[i] = busiest[c];
+                    total_engine[i] = total_engine[c].clone();
+                }
+                hung[i] |= hung[c];
                 let t = total[c];
                 total[i].add(t);
                 below[i] += 1 + below[c];
                 app[i] |= app[c];
             }
         }
-        let services = |p: &Proc| extra.services.get(&p.key.pid).map(|s| s.join(", "));
+        let services = |p: &Proc| {
+            let list = extra.services.get(&p.key.pid)?;
+            Some(match list.as_slice() {
+                [(_, display)] => display.clone(),
+                _ => list
+                    .iter()
+                    .map(|s| s.0.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            })
+        };
+        let users = procs
+            .iter()
+            .map(|p| extra.users.get(&p.key).cloned().unwrap_or_default())
+            .collect();
         let titles: Vec<String> = procs
             .iter()
             .map(|p| match services(p) {
@@ -204,7 +258,13 @@ impl Forest {
                     "{t} {} {} {}",
                     p.name,
                     p.key.pid,
-                    services(p).unwrap_or_default()
+                    extra
+                        .services
+                        .get(&p.key.pid)
+                        .into_iter()
+                        .flatten()
+                        .map(|(name, display)| format!("{name} {display} "))
+                        .collect::<String>()
                 )
                 .to_lowercase()
             })
@@ -219,6 +279,44 @@ impl Forest {
             total,
             below,
             app,
+            hung,
+            users,
+            own_engine,
+            total_engine,
+        }
+    }
+
+    pub fn user(&self, index: usize) -> &str {
+        &self.users[index]
+    }
+
+    /// "Not responding", "Suspended" or nothing.
+    pub fn status(&self, index: usize) -> &'static str {
+        if self.hung[index] {
+            "Not responding"
+        } else if self.procs[index].suspended {
+            "Suspended"
+        } else {
+            ""
+        }
+    }
+
+    pub fn engine(&self, row: &Row) -> &str {
+        if row.whole_group {
+            &self.total_engine[row.index]
+        } else {
+            &self.own_engine[row.index]
+        }
+    }
+
+    fn kind(&self, root: usize) -> Kind {
+        let name = &self.procs[root].name;
+        if self.app[root] {
+            Kind::App
+        } else if WINDOWS.iter().any(|w| name.eq_ignore_ascii_case(w)) {
+            Kind::Windows
+        } else {
+            Kind::Background
         }
     }
 
@@ -254,6 +352,7 @@ impl Forest {
                     below: 0,
                     expanded: false,
                     usage: self.own[index],
+                    whole_group: false,
                 })
             }));
             return rows;
@@ -265,20 +364,28 @@ impl Forest {
             inner[i] = self.children[i].iter().any(|&c| shown[c]);
             shown[i] |= inner[i];
         }
-        for (title, app) in [("Apps", true), ("Background processes", false)] {
+        const KINDS: [(&str, Option<Kind>); 3] = [
+            ("Apps", Some(Kind::App)),
+            ("Background processes", Some(Kind::Background)),
+            ("Windows processes", Some(Kind::Windows)),
+        ];
+        let groups: &[_] = if view.by_type { &KINDS } else { &[("", None)] };
+        for &(title, kind) in groups {
             let roots: Vec<usize> = self
                 .roots
                 .iter()
                 .copied()
-                .filter(|&i| shown[i] && self.app[i] == app)
+                .filter(|&i| shown[i] && kind.is_none_or(|k| self.kind(i) == k))
                 .collect();
             if roots.is_empty() {
                 continue;
             }
-            rows.push(Line::Heading {
-                title,
-                count: roots.len(),
-            });
+            if kind.is_some() {
+                rows.push(Line::Heading {
+                    title,
+                    count: roots.len(),
+                });
+            }
             let mut stack = Vec::new();
             self.push_sorted(&mut stack, &roots, 0, &shown, view);
             while let Some((index, depth)) = stack.pop() {
@@ -300,6 +407,7 @@ impl Forest {
                     below,
                     expanded,
                     usage,
+                    whole_group: !expanded,
                 }));
                 if expanded {
                     self.push_sorted(&mut stack, &self.children[index], depth + 1, &shown, view);
@@ -332,6 +440,11 @@ impl Forest {
                     .name
                     .to_lowercase()
                     .cmp(&self.procs[b].name.to_lowercase()),
+                Column::Status => self.status(a).cmp(self.status(b)),
+                Column::User => self.users[a].cmp(&self.users[b]),
+                Column::Engine if view.grouped => self.total_engine[a].cmp(&self.total_engine[b]),
+                Column::Engine => self.own_engine[a].cmp(&self.own_engine[b]),
+                Column::Description => self.titles[a].cmp(&self.titles[b]),
                 Column::Pid => self.procs[a].key.pid.cmp(&self.procs[b].key.pid),
                 Column::Cpu => x.cpu.total_cmp(&y.cpu),
                 Column::Memory => x.memory.cmp(&y.memory),
@@ -354,7 +467,7 @@ fn is_launcher(name: &str) -> bool {
     LAUNCHERS.iter().any(|l| name.eq_ignore_ascii_case(l))
 }
 
-/// The text of a numeric cell.
+/// The text of a numeric cell; the others come from the [`Forest`].
 pub fn cell(column: Column, usage: &Usage, pid: u32) -> String {
     let percent = |v: f32| {
         if v < 0.05 {
@@ -364,7 +477,9 @@ pub fn cell(column: Column, usage: &Usage, pid: u32) -> String {
         }
     };
     match column {
-        Column::Name => String::new(),
+        Column::Name | Column::Status | Column::User | Column::Engine | Column::Description => {
+            String::new()
+        }
         Column::Pid => pid.to_string(),
         Column::Cpu => percent(usage.cpu),
         Column::Gpu => percent(usage.gpu),
@@ -419,8 +534,8 @@ mod tests {
             proc(3, 2, 30, "node.exe", 7.0, 200),
         ];
         let extra = Extra {
-            gpu: HashMap::from([(3, 12.0)]),
-            services: HashMap::from([(5, vec!["FakeSvc".to_string()])]),
+            gpu: HashMap::from([(3, (12.0, "GPU 0 - 3D".to_string()))]),
+            services: HashMap::from([(5, vec![("FakeSvc".into(), "Fake Service".into())])]),
             titles: HashMap::from([(
                 Key {
                     created: 20,
@@ -430,6 +545,8 @@ mod tests {
             )]),
             // Only the child has a window; that makes its whole group an app.
             apps: HashSet::from([3]),
+            hung: HashSet::from([3]),
+            ..Extra::default()
         };
         Forest::new(procs, &extra)
     }
@@ -444,6 +561,7 @@ mod tests {
     fn view<'a>(expanded: &'a HashSet<Key>, search: &'a str) -> View<'a> {
         View {
             grouped: true,
+            by_type: true,
             expanded,
             search,
             sort: Column::Cpu,
@@ -455,7 +573,8 @@ mod tests {
     fn collapsed_groups_show_totals_and_explorer_does_not_swallow_apps() {
         let f = sample();
         let rows = f.rows(&view(&HashSet::new(), ""));
-        assert_eq!(pids(&f, &rows), [0, 2, 0, 5, 1]);
+        // Apps, background, Windows.
+        assert_eq!(pids(&f, &rows), [0, 2, 0, 5, 0, 1]);
         let rows: Vec<Row> = rows.iter().filter_map(|l| l.row().copied()).collect();
         assert_eq!(
             rows[0].usage,
@@ -468,6 +587,9 @@ mod tests {
             }
         );
         assert_eq!(rows[0].below, 2);
+        // What a child does shows on its closed group.
+        assert_eq!(f.engine(&rows[0]), "GPU 0 - 3D");
+        assert_eq!(f.status(rows[0].index), "Not responding");
     }
 
     #[test]
@@ -478,9 +600,10 @@ mod tests {
             pid: 2,
         }]);
         let rows = f.rows(&view(&open, ""));
-        assert_eq!(pids(&f, &rows), [0, 2, 3, 0, 5, 1]);
+        assert_eq!(pids(&f, &rows), [0, 2, 3, 0, 5, 0, 1]);
         let rows: Vec<Row> = rows.iter().filter_map(|l| l.row().copied()).collect();
         assert_eq!(rows[0].usage.memory, 100);
+        assert_eq!(f.engine(&rows[0]), "");
         assert_eq!((rows[1].depth, rows[1].usage.memory), (1, 210));
     }
 
@@ -514,6 +637,17 @@ mod tests {
             ..v
         };
         assert_eq!(pids(&f, &f.rows(&v)), [4, 1, 2, 3, 5]);
+    }
+
+    #[test]
+    fn trees_without_types_have_no_headings() {
+        let f = sample();
+        let none = HashSet::new();
+        let v = View {
+            by_type: false,
+            ..view(&none, "")
+        };
+        assert_eq!(pids(&f, &f.rows(&v)), [2, 5, 1]);
     }
 
     #[test]

@@ -119,6 +119,7 @@ fn reads_services_and_gpu() {
             load.total,
             load.by_pid.len()
         );
+        println!("{:#?}", snaptask::gpu::adapters());
         assert!((0.0..=100.0).contains(&load.total));
     }
 }

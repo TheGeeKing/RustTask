@@ -1,14 +1,42 @@
-//! Per-process GPU load from the Windows performance counters.
-use crate::sys::from_wide_ptr;
-use std::{collections::HashMap, ptr};
-use windows_sys::Win32::System::Performance::*;
+//! GPU load and memory, per process and per adapter.
+use crate::{
+    pdh::{Counter, Query},
+    sys::from_wide,
+};
+use std::{collections::HashMap, ffi::c_void, ptr};
+use windows_sys::Wdk::Graphics::Direct3D::*;
+
+/// What one process does on its busiest engine.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProcessLoad {
+    pub percent: f32,
+    /// The adapter's LUID, as counters spell it.
+    pub adapter: String,
+    /// The engine type, such as `3D`.
+    pub engine: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AdapterLoad {
+    /// Load of the busiest engine of each type, in percent.
+    pub engines: HashMap<String, f32>,
+    pub dedicated_used: u64,
+    pub shared_used: u64,
+}
+
+impl AdapterLoad {
+    pub fn busiest(&self) -> f32 {
+        self.engines.values().fold(0.0, |a, b| a.max(*b))
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct GpuLoad {
     /// Busiest engine across all adapters, in percent.
     pub total: f32,
-    /// Busiest engine of each process, in percent.
-    pub by_pid: HashMap<u32, f32>,
+    pub by_pid: HashMap<u32, ProcessLoad>,
+    /// By LUID.
+    pub adapters: HashMap<String, AdapterLoad>,
 }
 
 /// Folds (instance name, percent) pairs, named like `pid_12_luid_0x0_0x1_phys_0_eng_3_engtype_3D`.
@@ -25,95 +53,147 @@ pub fn summarize<'a>(items: impl Iterator<Item = (&'a str, f64)>) -> GpuLoad {
         *engines.entry(engine).or_default() += value;
         if value > 0.0 {
             let slot = load.by_pid.entry(pid).or_default();
-            *slot = slot.max(value.min(100.0) as f32);
+            let percent = value.min(100.0) as f32;
+            if percent > slot.percent {
+                *slot = ProcessLoad {
+                    percent,
+                    adapter: luid(engine).to_string(),
+                    engine: engine_type(engine).to_string(),
+                };
+            }
         }
     }
-    load.total = engines.values().fold(0.0, |a: f64, b| a.max(*b)).min(100.0) as f32;
+    for (engine, value) in engines {
+        let value = value.min(100.0) as f32;
+        load.total = load.total.max(value);
+        let adapter = load.adapters.entry(luid(engine).to_string()).or_default();
+        let slot = adapter
+            .engines
+            .entry(engine_type(engine).to_string())
+            .or_default();
+        *slot = slot.max(value);
+    }
     load
 }
 
-/// An open counter query. Opening takes a second or more, so do it off the UI thread.
+/// `0x0_0x1` in `luid_0x0_0x1_phys_0_...`.
+fn luid(instance: &str) -> &str {
+    let rest = instance.strip_prefix("luid_").unwrap_or(instance);
+    rest.split("_phys").next().unwrap_or(rest)
+}
+
+fn engine_type(instance: &str) -> &str {
+    instance.split_once("engtype_").map_or("", |e| e.1)
+}
+
 pub struct GpuMonitor {
-    query: PDH_HQUERY,
-    counter: PDH_HCOUNTER,
-    buf: Vec<u64>,
+    query: Query,
+    load: Counter,
+    dedicated: Option<Counter>,
+    shared: Option<Counter>,
 }
 
 impl GpuMonitor {
-    /// Returns `None` when this PC has no GPU counters.
+    /// Takes a second or more. Returns `None` when this PC has no GPU counters.
     pub fn open() -> Option<Self> {
-        let path: Vec<u16> = "\\GPU Engine(*)\\Utilization Percentage\0"
-            .encode_utf16()
-            .collect();
-        let (mut query, mut counter) = (ptr::null_mut(), ptr::null_mut());
-        // SAFETY: valid out pointers and a NUL-terminated path.
-        unsafe {
-            if PdhOpenQueryW(ptr::null(), 0, &mut query) != 0 {
-                return None;
-            }
-            // Built first so that an early return closes the query.
-            let mut monitor = Self {
-                query,
-                counter,
-                buf: Vec::new(),
-            };
-            if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 {
-                return None;
-            }
-            monitor.counter = counter;
-            PdhCollectQueryData(query);
-            Some(monitor)
-        }
+        let mut query = Query::open()?;
+        let load = query.add("\\GPU Engine(*)\\Utilization Percentage")?;
+        let dedicated = query.add("\\GPU Adapter Memory(*)\\Dedicated Usage");
+        let shared = query.add("\\GPU Adapter Memory(*)\\Shared Usage");
+        query.collect();
+        Some(Self {
+            query,
+            load,
+            dedicated,
+            shared,
+        })
     }
 
     /// Load since the previous call.
     pub fn sample(&mut self) -> Option<GpuLoad> {
-        // SAFETY: the buffer holds `size` bytes as PDH asked; item names point into it
-        // and are copied before the buffer is reused.
-        unsafe {
-            if PdhCollectQueryData(self.query) != 0 {
-                return None;
-            }
-            let (mut size, mut n) = ((self.buf.len() * 8) as u32, 0);
-            loop {
-                let data = if size == 0 {
-                    ptr::null_mut()
+        if !self.query.collect() {
+            return None;
+        }
+        let items = self.query.instances(self.load)?;
+        let mut load = summarize(items.iter().map(|(n, v)| (n.as_str(), *v)));
+        for (counter, dedicated) in [(self.dedicated, true), (self.shared, false)] {
+            let items = counter.and_then(|c| self.query.instances(c));
+            for (name, value) in items.unwrap_or_default() {
+                let adapter = load.adapters.entry(luid(&name).to_string()).or_default();
+                if dedicated {
+                    adapter.dedicated_used += value as u64;
                 } else {
-                    self.buf.as_mut_ptr().cast()
-                };
-                match PdhGetFormattedCounterArrayW(
-                    self.counter,
-                    PDH_FMT_DOUBLE,
-                    &mut size,
-                    &mut n,
-                    data,
-                ) {
-                    0 => break,
-                    PDH_MORE_DATA => {
-                        size += 16 * 1024;
-                        self.buf.resize(size as usize / 8 + 1, 0);
-                    }
-                    _ => return None,
+                    adapter.shared_used += value as u64;
                 }
             }
-            let items: Vec<(String, f64)> = std::slice::from_raw_parts(
-                self.buf.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(),
-                n as usize,
-            )
-            .iter()
-            .filter(|i| i.FmtValue.CStatus <= PDH_CSTATUS_NEW_DATA)
-            .map(|i| (from_wide_ptr(i.szName), i.FmtValue.Anonymous.doubleValue))
-            .collect();
-            Some(summarize(items.iter().map(|(n, v)| (n.as_str(), *v))))
         }
+        Some(load)
     }
 }
 
-impl Drop for GpuMonitor {
-    fn drop(&mut self) {
-        // SAFETY: the query is open and owned.
-        unsafe { PdhCloseQuery(self.query) };
+/// A graphics card, leaving out software renderers.
+#[derive(Clone, Debug)]
+pub struct Adapter {
+    /// Spelled as in the counters, to match [`GpuLoad::adapters`].
+    pub luid: String,
+    pub name: String,
+    pub dedicated: u64,
+    pub shared: u64,
+}
+
+/// The graphics cards of this PC, in the order Windows numbers them.
+pub fn adapters() -> Vec<Adapter> {
+    let mut found = [D3DKMT_ADAPTERINFO::default(); 32];
+    let mut list = D3DKMT_ENUMADAPTERS2 {
+        NumAdapters: found.len() as u32,
+        pAdapters: found.as_mut_ptr(),
+    };
+    // SAFETY: the array holds as many entries as declared.
+    if unsafe { D3DKMTEnumAdapters2(&mut list) } < 0 {
+        return Vec::new();
     }
+    let mut out = Vec::new();
+    for a in found.iter().take(list.NumAdapters as usize) {
+        let mut kind = 0u32;
+        let mut names = D3DKMT_ADAPTERREGISTRYINFO::default();
+        let mut size = D3DKMT_SEGMENTSIZEINFO::default();
+        // SAFETY: each buffer is the struct its query type documents; the handle is closed once.
+        unsafe {
+            let known = query_adapter(a.hAdapter, KMTQAITYPE_ADAPTERTYPE, &mut kind);
+            query_adapter(a.hAdapter, KMTQAITYPE_ADAPTERREGISTRYINFO, &mut names);
+            query_adapter(a.hAdapter, KMTQAITYPE_GETSEGMENTSIZE, &mut size);
+            D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER {
+                hAdapter: a.hAdapter,
+            });
+            // Bit 0: it can render. Bit 2: it is software.
+            if !known || kind & 1 == 0 || kind & 4 != 0 {
+                continue;
+            }
+        }
+        out.push(Adapter {
+            luid: format!(
+                "0x{:08X}_0x{:08X}",
+                a.AdapterLuid.HighPart, a.AdapterLuid.LowPart
+            ),
+            name: from_wide(&names.AdapterString),
+            dedicated: size.DedicatedVideoMemorySize,
+            shared: size.SharedSystemMemorySize,
+        });
+    }
+    out
+}
+
+/// # Safety
+/// `T` must be the struct that `kind` documents.
+unsafe fn query_adapter<T>(adapter: u32, kind: KMTQUERYADAPTERINFOTYPE, out: &mut T) -> bool {
+    let mut q = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: adapter,
+        Type: kind,
+        pPrivateDriverData: ptr::from_mut(out).cast::<c_void>(),
+        PrivateDriverDataSize: size_of::<T>() as u32,
+    };
+    // SAFETY: the size matches the buffer; the caller vouches for its type.
+    unsafe { D3DKMTQueryAdapterInfo(&mut q) >= 0 }
 }
 
 #[cfg(test)]
@@ -131,8 +211,15 @@ mod tests {
             ]
             .into_iter(),
         );
-        assert_eq!(load.by_pid[&10], 30.0);
-        assert_eq!(load.by_pid[&20], 25.0);
+        assert_eq!(load.by_pid[&10].percent, 30.0);
+        assert_eq!(load.by_pid[&10].engine, "3D");
+        assert_eq!(load.by_pid[&20].percent, 25.0);
         assert_eq!(load.total, 55.0);
+        let adapter = &load.adapters["0x0_0x1"];
+        assert_eq!(
+            (adapter.engines["3D"], adapter.engines["Copy"]),
+            (55.0, 5.0)
+        );
+        assert_eq!(adapter.busiest(), 55.0);
     }
 }
