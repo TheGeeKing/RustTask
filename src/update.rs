@@ -64,6 +64,8 @@ pub enum Error {
     /// The program is not the one that was signed, or someone else signed it.
     Untrusted,
     Install(io::Error),
+    /// The new program could not be put in place, nor the old one put back from this path.
+    Stranded(PathBuf),
 }
 
 impl fmt::Display for Error {
@@ -79,6 +81,11 @@ impl fmt::Display for Error {
                 write!(f, "no permission to replace the program file")
             }
             Self::Install(e) => write!(f, "the program file couldn't be replaced ({e})"),
+            Self::Stranded(old) => write!(
+                f,
+                "the program file couldn't be put back, rename {} yourself",
+                old.display()
+            ),
         }
     }
 }
@@ -161,25 +168,33 @@ impl Update {
     ///
     /// # Errors
     /// [`Error::Install`] when a file can't be written or renamed; `exe` is then still the old one.
+    /// [`Error::Stranded`] when even that failed; both programs are then kept beside `exe`.
     pub fn install(&self, exe: &Path) -> Result<(), Error> {
         let (new, old) = (beside(exe, ".new"), beside(exe, ".old"));
-        let result = write_through(&new, &self.program).and_then(|()| {
-            fs::rename(exe, &old)?;
-            fs::rename(&new, exe).inspect_err(|_| {
-                // Nothing better is left to try if this fails too.
-                let _ = fs::rename(&old, exe);
-            })
-        });
-        result.map_err(|e| {
+        let give_up = |e| {
             let _ = fs::remove_file(&new);
             Error::Install(e)
-        })
+        };
+        write_through(&new, &self.program).map_err(give_up)?;
+        fs::rename(exe, &old).map_err(give_up)?;
+        if let Err(e) = fs::rename(&new, exe) {
+            return Err(match fs::rename(&old, exe) {
+                Ok(()) => give_up(e),
+                Err(_) => Error::Stranded(old),
+            });
+        }
+        Ok(())
     }
 }
 
 /// Removes what [`Update::install`] left behind. True when there was something and it is gone.
 pub fn clean_up(exe: &Path) -> bool {
     fs::remove_file(beside(exe, ".old")).is_ok()
+}
+
+/// Whether an earlier update is in place while a copy of the old program still runs.
+pub fn is_unfinished(exe: &Path) -> bool {
+    beside(exe, ".old").exists()
 }
 
 fn beside(exe: &Path, ending: &str) -> PathBuf {

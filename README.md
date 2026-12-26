@@ -20,7 +20,7 @@ A task manager for Windows that opens almost instantly, even on a busy machine. 
 
 ## Updates
 
-Once a day, RustTask asks GitHub for the latest release. It installs a newer one only if its [minisign](https://jedisct1.github.io/minisign/) signature matches the key built into the program, and switches to it at the next start. Options > Update automatically turns this off; Options > Check for updates looks right away. Debug builds never update.
+Shortly after it starts and then once a day, RustTask asks GitHub for the latest release. It installs a newer one only if its [minisign](https://jedisct1.github.io/minisign/) signature matches the key built into the program, and switches to it at the next start. Options > Update automatically turns this off; Options > Check for updates looks right away. Debug builds never update.
 
 To check a download yourself:
 

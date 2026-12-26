@@ -175,13 +175,16 @@ fn replaces_a_program_while_it_runs() {
         .expect("newer");
     let installed = update.install(&exe);
     let in_use = clean_up(&exe);
+    let unfinished = is_unfinished(&exe);
     let _ = running.kill();
     let _ = running.wait();
 
     installed.expect("installed");
     assert_eq!(fs::read(&exe).expect("read"), PROGRAM);
     assert!(!in_use, "the old program was still running");
+    assert!(unfinished);
     assert!(clean_up(&exe), "nothing holds the old program any more");
+    assert!(!is_unfinished(&exe));
     let left: Vec<_> = fs::read_dir(&folder.0).expect("list").collect();
     assert_eq!(left.len(), 1);
 }

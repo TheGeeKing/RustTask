@@ -375,6 +375,13 @@ fn update_loop(window: isize, shared: &Shared, rx: &Receiver<()>) {
         if !asked && !updates_itself() {
             continue;
         }
+        if update::is_unfinished(&exe) {
+            // Another user's copy, for example, which shares the program file.
+            if asked {
+                say("RustTask was updated while another copy ran. Exit every copy, then start it again.".into());
+            }
+            continue;
+        }
         let result = source.newer_than(Version::current()).and_then(|update| {
             let Some(update) = update else {
                 return Ok(None);
@@ -395,6 +402,8 @@ fn update_loop(window: isize, shared: &Shared, rx: &Receiver<()>) {
                 Version::current()
             )),
             Err(e) if asked => say(format!("Couldn't update RustTask: {e}.")),
+            // Without a program file, the next start would fail.
+            Err(e @ update::Error::Stranded(_)) => say(format!("Couldn't update RustTask: {e}.")),
             // Nobody asked, so a failure is not worth a message; the next check is a day away.
             Ok(None) | Err(_) => {}
         }
