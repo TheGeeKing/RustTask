@@ -75,7 +75,7 @@ Run the tests with `cargo test`. They only end processes they started themselves
 
 ### Screenshots
 
-The screenshots above use mock data from [src/mock.rs](src/mock.rs). After changing the window, retake them (needs PowerShell 7):
+The screenshots above use mock data from [src/mock.rs](src/mock.rs). After changing the window, retake them (needs PowerShell 7.6 or later):
 
 ```powershell
 pwsh scripts/screenshots.ps1

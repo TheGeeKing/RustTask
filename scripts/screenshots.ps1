@@ -1,4 +1,4 @@
-#Requires -Version 7
+#Requires -Version 7.6
 <#
 .SYNOPSIS
 Retakes the README screenshots with mock data.
@@ -12,7 +12,7 @@ installed copy of RustTask can keep running.
 pwsh scripts/screenshots.ps1
 
 .EXAMPLE
-pwsh scripts/screenshots.ps1 -Tab Processes, Performance -Theme dark
+./scripts/screenshots.ps1 -Tab Processes, Performance -Theme dark
 #>
 param(
     [ValidateSet('Processes', 'Performance', 'Startup', 'Users', 'Details', 'Services')]
@@ -25,6 +25,9 @@ $ErrorActionPreference = 'Stop'
 
 # What src/main.rs calls its window, controls and commands.
 $tabs = 'Processes', 'Performance', 'Startup', 'Users', 'Details', 'Services'
+# Any casing is accepted, but the lookups and file names below need this one.
+$Tab = $tabs | Where-Object { $_ -in $Tab }
+$Theme = $Theme.ToLowerInvariant()
 $firstTab = 20
 $exit = 8
 $testName = 'Screenshots'
