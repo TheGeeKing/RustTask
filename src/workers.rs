@@ -139,6 +139,20 @@ impl Workers {
         }
     }
 
+    /// Workers that never do anything.
+    #[cfg(test)]
+    pub fn idle() -> Self {
+        Self {
+            shared: Arc::default(),
+            window: 0,
+            sampler: channel().0,
+            gpu: channel().0,
+            hardware: channel().0,
+            files: channel().0,
+            updates: channel().0,
+        }
+    }
+
     /// Refreshes at once, then at the given pace; a hidden window needs little.
     pub fn set_pace(&self, visible: bool, every: Option<Duration>) {
         let hidden = every.map(|_| HIDDEN_EVERY);
