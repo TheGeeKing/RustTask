@@ -6,24 +6,18 @@
 
 ## Setting up, once
 
-Create the key. Choose a password when asked.
+From the repository root:
 
 ```powershell
 winget install jedisct1.minisign
-New-Item -ItemType Directory -Force "$HOME\.minisign"
-minisign -G -E -f -p minisign.pub -s "$HOME\.minisign\snaptask.key"
+Remove-Item minisign.pub # the placeholder
+minisign -G -E -W -p minisign.pub -s "$HOME\snaptask-update.key"
+Get-Content "$HOME\snaptask-update.key" | gh secret set UPDATE_KEY
 ```
 
-`-E` makes a key every minisign version can check. Commit `minisign.pub`: it is built into the program, which stays without updates until then.
+`-E` makes a key every minisign version can check, and `-W` leaves out the password, so one secret is enough. If minisign says the key already exists, keep that one: `-f` would overwrite it.
 
-Give the secret key and its password to GitHub. The second command asks for the password.
-
-```powershell
-Get-Content -Raw "$HOME\.minisign\snaptask.key" | gh secret set MINISIGN_SECRET_KEY
-gh secret set MINISIGN_PASSWORD
-```
-
-Keep a copy of the key and the password somewhere safe. Installed copies only accept releases signed with this key, so losing it means everyone has to download SnapTask again by hand.
+Commit `minisign.pub`: it is built into the program, which stays without updates until then. Back up the private key somewhere safe, since anyone who has the file can sign updates. Installed copies trust only that key: if it is lost or changed, users have to update by hand once.
 
 In the repository settings, under Actions > General, turn on "Allow GitHub Actions to create and approve pull requests". The repository has to be public for updates to reach anyone.
 
