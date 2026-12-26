@@ -1,5 +1,10 @@
 name: Release
 
+# Setup (see RELEASING.md):
+# - Allow GitHub Actions to create pull requests (Settings > Actions > General).
+# - An UPDATE_KEY secret: the private key that signs the releases.
+# - Optional: a RELEASE_PLEASE_TOKEN secret, a fine-grained token with read and write access to
+#   Contents and Pull requests. Its pull requests run CI by themselves.
 on:
   push:
     branches: [main]
@@ -27,14 +32,18 @@ jobs:
       issues: write
       pull-requests: write
       actions: write
+    env:
+      OWN_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
     outputs:
       created: ${{ steps.release.outputs.release_created }}
       tag: ${{ steps.release.outputs.tag_name }}
     steps:
       - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: release
-      # GitHub starts no workflows for a pull request that a workflow opened.
-      - if: steps.release.outputs.prs_created == 'true'
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+      # GitHub starts no workflows for a pull request opened with its default token.
+      - if: steps.release.outputs.prs_created == 'true' && env.OWN_TOKEN != 'true'
         run: gh workflow run ci.yml --ref "$BRANCH"
         env:
           BRANCH: ${{ fromJSON(steps.release.outputs.pr || '{}').headBranchName }}
@@ -93,16 +102,15 @@ jobs:
       - name: Sign
         working-directory: dist
         env:
-          KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-          PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
         run: |
-          [ -n "$KEY" ] || { echo "::error::MINISIGN_SECRET_KEY is not set, see RELEASING.md"; exit 1; }
+          [ -n "$UPDATE_KEY" ] || { echo "::error::UPDATE_KEY is not set, see RELEASING.md"; exit 1; }
           umask 077
           trap 'rm -f "$RUNNER_TEMP/key"' EXIT
           # Secrets pasted on Windows carry carriage returns, which minisign refuses.
-          printf '%s\n' "$KEY" | tr -d '\r' > "$RUNNER_TEMP/key"
+          printf '%s\n' "$UPDATE_KEY" | tr -d '\r' > "$RUNNER_TEMP/key"
           # The updater reads the version from this signed comment.
-          printf '%s\n' "$PASSWORD" | minisign -S -s "$RUNNER_TEMP/key" -m snaptask.exe \
+          minisign -S -s "$RUNNER_TEMP/key" -m snaptask.exe \
             -c "SnapTask release" -t "snaptask ${TAG#v}"
       # The key in the repository is the one built into the program.
       - name: Check the signature like a user would
