@@ -90,6 +90,14 @@ jobs:
     env:
       TAG: ${{ inputs.tag || needs.prepare.outputs.tag }}
     steps:
+      # Replacing the files of a published release would break updates meanwhile.
+      - name: Check that the release is still a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+          [ "$draft" = true ] || { echo "::error::$TAG is already published"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ env.TAG }}
@@ -121,4 +129,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release upload "$TAG" dist/rusttask.exe dist/rusttask.exe.minisig --clobber
-          gh release edit "$TAG" --draft=false
+          # Updates come from the latest release, which a late retry of an older tag must not become.
+          published=$(gh release list --exclude-drafts --limit 100 --json tagName --jq '.[].tagName')
+          newest=$(printf '%s\n%s\n' "$published" "$TAG" | sort -V | tail -n 1)
+          latest=$([ "$newest" = "$TAG" ] && echo true || echo false)
+          gh release edit "$TAG" --draft=false --latest="$latest"
