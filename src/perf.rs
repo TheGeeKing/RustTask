@@ -648,4 +648,97 @@ mod tests {
         let points: Vec<_> = h.points(&Series::Cpu).collect();
         assert_eq!(points, [(10.0, 2.0), (0.0, 3.0)]);
     }
+
+    fn app() -> App {
+        let mut a = App::new(crate::workers::Workers::idle(), "", true, 1);
+        a.memory = (6 << 30, 15 << 30);
+        a.machine.installed = 16 << 30;
+        a
+    }
+
+    fn fact<'a>(p: &'a Page, name: &str) -> Option<&'a str> {
+        p.facts.iter().find(|f| f.0 == name).map(|f| f.1.as_str())
+    }
+
+    fn figure<'a>(p: &'a Page, name: &str) -> &'a str {
+        let found = p.stats.iter().find(|s| s.name == name);
+        &found.unwrap_or_else(|| panic!("no {name}")).value
+    }
+
+    #[test]
+    fn every_device_has_its_page() {
+        let mut a = app();
+        a.reading.disks = vec![
+            Disk::default(),
+            Disk {
+                number: 1,
+                ..Disk::default()
+            },
+        ];
+        a.reading.nets = vec![Net {
+            luid: 7,
+            ..Net::default()
+        }];
+        a.adapters = vec![Adapter {
+            luid: "0x0_0x1".into(),
+            name: "Card".into(),
+            dedicated: 0,
+            shared: 0,
+        }];
+        let subjects: Vec<_> = pages(&a).into_iter().map(|p| p.subject).collect();
+        assert_eq!(
+            subjects,
+            [
+                Subject::Cpu,
+                Subject::Memory,
+                Subject::Disk(0),
+                Subject::Disk(1),
+                Subject::Net(7),
+                Subject::Gpu("0x0_0x1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn up_time_counts_days() {
+        let mut a = app();
+        a.totals.uptime_secs = 2 * 86400 + 3 * 3600 + 4 * 60 + 5;
+        assert_eq!(figure(&cpu(&a), "Up time"), "2:03:04:05");
+    }
+
+    #[test]
+    fn processors_share_a_grid_no_taller_than_wide() {
+        let mut a = app();
+        a.core_graphs = true;
+        for (n, rows) in [
+            (1, vec![1]),
+            (6, vec![3, 3]),
+            (12, vec![4, 4, 4]),
+            (5, vec![3, 2]),
+        ] {
+            a.reading.cores = vec![0.0; n];
+            let grid: Vec<_> = cpu(&a).charts.iter().map(|r| r.1.len()).collect();
+            assert_eq!(grid, rows, "{n} processors");
+        }
+        a.core_graphs = false;
+        assert_eq!(cpu(&a).charts.len(), 1);
+    }
+
+    #[test]
+    fn memory_adds_up_to_what_windows_can_use() {
+        let mut a = app();
+        a.reading.lists = Some(MemoryLists {
+            modified: 1 << 30,
+            standby: 4 << 30,
+            free: 5 << 30,
+        });
+        let p = memory(&a);
+        assert_eq!(p.composition.iter().map(|c| c.1).sum::<u64>(), 15 << 30);
+        assert_eq!(p.subtitle, "16.0 GB");
+        assert_eq!(p.brief, ["6.0/15.0 GB (40%)"]);
+        assert_eq!(fact(&p, "Hardware reserved"), Some("1.0 GB"));
+        assert_eq!(figure(&p, "Available"), "9.0 GB");
+        assert_eq!(figure(&p, "Cached"), "5.0 GB");
+        assert_eq!(fact(&p, "Speed"), None, "unknown facts are left out");
+    }
 }

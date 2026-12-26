@@ -775,4 +775,193 @@ mod tests {
         assert!(magnitude("10.0%") > magnitude("9.9%"));
         assert_eq!(magnitude("7-Zip"), 0);
     }
+
+    fn proc(pid: u32, parent: u32, name: &str, cpu: f32, session: u32) -> Proc {
+        Proc {
+            key: Key {
+                created: i64::from(pid),
+                pid,
+            },
+            parent,
+            name: name.into(),
+            cpu,
+            memory: u64::from(pid) << 20,
+            io: 0.0,
+            threads: 1,
+            handles: 1,
+            session,
+            suspended: false,
+        }
+    }
+
+    /// The names of the processes, or "-" for a heading.
+    fn names(a: &App) -> Vec<String> {
+        a.lines
+            .iter()
+            .map(|l| l.row().map_or("-".into(), |r| a.proc(r).name.clone()))
+            .collect()
+    }
+
+    fn snapshot() -> Snapshot {
+        Snapshot {
+            procs: vec![
+                proc(10, 0, "editor.exe", 1.0, 1),
+                proc(20, 10, "helper.exe", 30.0, 1),
+                proc(30, 0, "Backup.exe", 5.0, 2),
+            ],
+            cpu: 36.0,
+            apps: HashSet::from([10]),
+            hung: HashSet::new(),
+        }
+    }
+
+    fn app(tab: Tab) -> App {
+        let mut a = App::new(Workers::idle(), "", true, 1);
+        // Not whatever this PC has saved.
+        a.by_type = true;
+        a.tab = tab;
+        a.take_snapshot(snapshot());
+        a
+    }
+
+    fn service(name: &str, pid: u32) -> Service {
+        Service {
+            name: name.into(),
+            display: format!("The {name} service"),
+            pid,
+            state: if pid == 0 { 1 } else { 4 },
+            group: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_column_sorts_figures_down_and_names_up_first() {
+        let mut a = app(Tab::Details);
+        assert_eq!(names(&a), ["helper.exe", "Backup.exe", "editor.exe"]);
+        a.sort_by(4);
+        assert_eq!(names(&a), ["editor.exe", "Backup.exe", "helper.exe"]);
+        a.sort_by(0);
+        assert_eq!(names(&a), ["Backup.exe", "editor.exe", "helper.exe"]);
+        a.sort_by(5);
+        assert_eq!(names(&a), ["Backup.exe", "helper.exe", "editor.exe"]);
+        a.sort_by(1);
+        assert_eq!(names(&a), ["editor.exe", "helper.exe", "Backup.exe"]);
+        a.sort_by(99);
+        assert_eq!(a.sort(), (1, false), "there is no such column");
+        a.tab = Tab::Processes;
+        assert_eq!(a.sort(), (2, true), "each tab keeps its own order");
+    }
+
+    #[test]
+    fn the_selection_steps_over_headings_both_ways() {
+        let mut a = app(Tab::Processes);
+        assert_eq!(names(&a), ["-", "editor.exe", "-", "Backup.exe"]);
+        a.select(Some(0));
+        assert_eq!(a.selected_line(), Some(1));
+        a.select(Some(2));
+        assert_eq!(a.selected_line(), Some(3));
+        a.select(Some(2));
+        assert_eq!(a.selected_line(), Some(1));
+        a.select(None);
+        assert!(a.selected_proc().is_none());
+    }
+
+    #[test]
+    fn the_selection_follows_a_process_until_it_ends() {
+        let mut a = app(Tab::Details);
+        a.select(Some(0));
+        let mut next = snapshot();
+        next.procs[1].cpu = 0.0;
+        a.take_snapshot(next.clone());
+        assert_eq!(a.selected_line(), Some(2), "it moved down the list");
+        assert_eq!(a.selected_proc().expect("selected").name, "helper.exe");
+
+        // Another program that got the same PID is not the one that was selected.
+        next.procs[1].key.created += 1;
+        a.take_snapshot(next);
+        assert!(a.selected_proc().is_none());
+        assert!(a.selected_tree().is_empty());
+        assert_eq!(a.buttons().primary, Some(("End task", false)));
+    }
+
+    #[test]
+    fn end_tree_needs_more_than_one_process() {
+        let mut a = app(Tab::Processes);
+        a.select(Some(1));
+        assert_eq!(a.selected_tree().len(), 2);
+        assert_eq!(a.buttons().secondary, Some(("End tree", true)));
+        a.select(Some(3));
+        assert_eq!(a.buttons().primary, Some(("End task", true)));
+        assert_eq!(a.buttons().secondary, Some(("End tree", false)));
+    }
+
+    #[test]
+    fn services_offer_what_their_state_allows() {
+        let mut a = app(Tab::Services);
+        a.services = vec![service("Spooler", 0), service("Audio", 900)];
+        a.rebuild();
+        assert_eq!(a.buttons().primary, Some(("Stop", false)));
+        a.select(Some(0));
+        assert_eq!(a.selected_service().expect("selected").name, "Audio");
+        assert_eq!(a.buttons().primary, Some(("Stop", true)));
+        assert_eq!(a.buttons().secondary, Some(("Start", false)));
+        a.select(Some(1));
+        assert_eq!(a.buttons().primary, Some(("Stop", false)));
+        assert_eq!(a.buttons().secondary, Some(("Start", true)));
+        // The selection belongs to its tab.
+        a.tab = Tab::Users;
+        assert!(a.selected_service().is_none() && a.selected_session().is_none());
+    }
+
+    #[test]
+    fn tables_search_every_cell_and_keep_empty_ones_last() {
+        let mut a = app(Tab::Services);
+        a.services = vec![
+            service("Stopped", 0),
+            service("Big", 1000),
+            service("Small", 99),
+        ];
+        let ids = |a: &App| a.table.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        a.rebuild();
+        a.sort_by(1);
+        assert_eq!(ids(&a), ["Small", "Big", "Stopped"]);
+        a.sort_by(1);
+        assert_eq!(ids(&a), ["Big", "Small", "Stopped"]);
+        a.search = " THE SMALL ".into();
+        a.rebuild();
+        assert_eq!(ids(&a), ["Small"]);
+        a.search = "no such thing".into();
+        a.rebuild();
+        assert_eq!((a.line_count(), a.selected_line()), (0, None));
+    }
+
+    #[test]
+    fn users_show_what_their_programs_use_together() {
+        let mut a = app(Tab::Users);
+        let session = |id, user: &str, connected| Session {
+            id,
+            user: user.into(),
+            connected,
+        };
+        a.sessions = vec![session(1, "Ann", true), session(2, "Bob", false)];
+        a.rebuild();
+        let cells = &a.table[0].cells;
+        assert_eq!(cells[..3], ["Ann (2)", "", "31.0%"]);
+        assert_eq!(cells[3], "30.0 MB");
+        assert_eq!(a.table[1].cells[..2], ["Bob (1)", "Disconnected"]);
+        assert!(a.status().starts_with("2 users"));
+        a.sessions.pop();
+        assert!(a.status().starts_with("1 user "));
+    }
+
+    #[test]
+    fn the_status_line_puts_a_notice_first() {
+        let mut a = app(Tab::Processes);
+        a.hotkey = "Ctrl+Shift+X";
+        let status = a.status();
+        assert!(status.starts_with("3 processes      CPU 36%"), "{status}");
+        assert!(status.ends_with("Ctrl+Shift+X to show or hide"), "{status}");
+        a.notice = "Done.".into();
+        assert_eq!(a.status(), "Done.");
+    }
 }
