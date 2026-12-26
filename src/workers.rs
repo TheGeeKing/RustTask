@@ -140,7 +140,6 @@ impl Workers {
     }
 
     /// Workers that never do anything.
-    #[cfg(test)]
     pub fn idle() -> Self {
         Self {
             shared: Arc::default(),
@@ -431,15 +430,20 @@ fn describe(path: &str, known: &mut HashMap<String, FileInfo>) -> FileInfo {
     let (title, company) = version_info(path).unwrap_or_default();
     let info = FileInfo {
         path: path.to_string(),
-        icon: match file_icon(path) {
-            0 => generic_icon(),
-            icon => icon,
-        },
+        icon: icon(path),
         title,
         company,
     };
     known.insert(path.to_string(), info.clone());
     info
+}
+
+/// The icon of a program file, or the general one.
+pub fn icon(path: &str) -> isize {
+    match file_icon(path) {
+        0 => generic_icon(),
+        icon => icon,
+    }
 }
 
 /// The icon Windows gives programs that bring none.
