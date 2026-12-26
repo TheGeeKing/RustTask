@@ -286,32 +286,25 @@ pub fn allow_dark_mode() {
     }
 }
 
-/// Three rising bars, drawn once.
-pub fn app_icon() -> HICON {
+/// The icon embedded in the program file, at the size of a title bar or the tray when `small`.
+pub fn app_icon(small: bool) -> HICON {
     use std::sync::OnceLock;
-    static ICON: OnceLock<isize> = OnceLock::new();
-    *ICON.get_or_init(|| {
-        let mut pixels = vec![0u32; 32 * 32];
-        for (left, top, color) in [
-            (3, 18, 0xff5b_9dff_u32),
-            (13, 10, 0xff5b_9dff),
-            (23, 3, 0xffff_a031),
-        ] {
-            for y in top..29 {
-                pixels[y * 32 + left..y * 32 + left + 7].fill(color);
-            }
-        }
-        let mask = [0u8; 32 * 4];
-        // SAFETY: 32x32 at 32 bits, and a 1-bit mask, exactly as declared.
+    static ICONS: [OnceLock<isize>; 2] = [const { OnceLock::new() }; 2];
+    let (width, height) = if small {
+        (SM_CXSMICON, SM_CYSMICON)
+    } else {
+        (SM_CXICON, SM_CYICON)
+    };
+    *ICONS[usize::from(small)].get_or_init(|| {
+        // SAFETY: resource 1 of this module, see build.rs. Kept for the life of the app.
         unsafe {
-            CreateIcon(
-                ptr::null_mut(),
-                32,
-                32,
-                1,
-                32,
-                mask.as_ptr(),
-                pixels.as_ptr().cast(),
+            LoadImageW(
+                GetModuleHandleW(ptr::null()),
+                ptr::without_provenance(1),
+                IMAGE_ICON,
+                GetSystemMetrics(width),
+                GetSystemMetrics(height),
+                LR_DEFAULTCOLOR,
             ) as isize
         }
     }) as HICON

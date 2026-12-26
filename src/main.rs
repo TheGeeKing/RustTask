@@ -1137,7 +1137,7 @@ fn tray(window: HWND, add: bool) {
         uID: 1,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: WM_TRAY,
-        hIcon: theme::app_icon(),
+        hIcon: theme::app_icon(true),
         ..Default::default()
     };
     for (d, s) in data.szTip.iter_mut().zip(wide("RustTask")) {
@@ -2078,15 +2078,17 @@ fn main() {
         TASKBAR_CREATED.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
 
         let class_name = wide(CLASS);
-        let class = WNDCLASSW {
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
             hInstance: GetModuleHandleW(ptr::null()),
-            hIcon: theme::app_icon(),
+            hIcon: theme::app_icon(false),
+            hIconSm: theme::app_icon(true),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
             lpszClassName: class_name.as_ptr(),
             ..Default::default()
         };
-        RegisterClassW(&class);
+        RegisterClassExW(&class);
         let performance_class = wide(PERFORMANCE_CLASS);
         let page = WNDCLASSW {
             lpfnWndProc: Some(performance_proc),
