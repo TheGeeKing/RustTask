@@ -203,11 +203,13 @@ impl Stage {
 
     fn attach(&self, process: Process, hidden: bool) -> App {
         let pid = process.pid;
-        // Its message loop runs and has nothing left to do.
-        // SAFETY: the handle is open.
-        let idle = unsafe { WaitForInputIdle(process.handle, PATIENCE.as_millis() as u32) };
-        assert_eq!(idle, 0, "the program didn't get ready");
-        let window = wait("a window", || self.window().filter(|w| owner(*w) == pid));
+        let window = wait("a window", || {
+            let window = self.window().filter(|w| owner(*w) == pid)?;
+            // The controls follow a moment later, the list among the first.
+            // SAFETY: looks up a child window.
+            let list = unsafe { GetDlgItem(window, LIST) };
+            (!list.is_null()).then_some(window)
+        });
         let app = App { process, window };
         wait("a filled list", || (app.lines() > 0).then_some(()));
         if !hidden {
@@ -654,6 +656,8 @@ fn works_from_the_keyboard() {
 fn a_second_start_shows_the_running_copy() {
     let stage = Stage::new("second");
     let app = stage.open("--hidden");
+    // It answers commands, so by now it would have shown itself.
+    app.open_tab(SERVICES, "services");
     assert!(!is_visible(app.window));
 
     let start = |args| {
