@@ -42,6 +42,8 @@ pub struct GpuLoad {
     pub by_pid: HashMap<u32, ProcessLoad>,
     /// By LUID.
     pub adapters: HashMap<String, AdapterLoad>,
+    /// The power of some card is not known yet, but will be.
+    pub settling: bool,
 }
 
 /// Folds (instance name, percent) pairs, named like `pid_12_luid_0x0_0x1_phys_0_eng_3_engtype_3D`.
@@ -97,8 +99,8 @@ pub struct GpuMonitor {
     dedicated: Option<Counter>,
     shared: Option<Counter>,
     power: Option<GpuPower>,
-    /// LUID and PCI bus of each card.
-    buses: Vec<(String, u32)>,
+    /// LUID and PCI bus of each card, and whether it is a part of the processor.
+    buses: Vec<(String, u32, bool)>,
 }
 
 impl GpuMonitor {
@@ -117,7 +119,11 @@ impl GpuMonitor {
             power: None,
             buses: adapters()
                 .into_iter()
-                .filter_map(|a| Some((a.luid, a.bus?)))
+                .filter_map(|a| {
+                    let bus = a.bus?;
+                    // Intel's always are on the first bus; AMD's library knows about others.
+                    Some((a.luid, bus, bus == 0))
+                })
                 .collect(),
         })
     }
@@ -146,17 +152,26 @@ impl GpuMonitor {
             self.power = None;
         } else {
             let power = self.power.get_or_insert_with(GpuPower::open);
-            for (luid, bus) in &self.buses {
-                let adapter = load.adapters.entry(luid.clone()).or_default();
-                adapter.built_in = power.built_in(*bus);
+            for (_, bus, built_in) in &mut self.buses {
+                *built_in |= power.built_in(*bus);
             }
             for (bus, watts) in power.sample() {
-                if let Some((luid, _)) = self.buses.iter().find(|b| b.1 == bus) {
-                    load.adapters.entry(luid.clone()).or_default().watts = Some(watts);
+                load.settling |= watts.is_none();
+                if let Some((luid, ..)) = self.buses.iter().find(|b| b.1 == bus) {
+                    load.adapters.entry(luid.clone()).or_default().watts = watts;
                 }
             }
         }
+        for (luid, _, built_in) in &self.buses {
+            let adapter = load.adapters.entry(luid.clone()).or_default();
+            adapter.built_in = *built_in;
+        }
         Some(load)
+    }
+
+    /// Closes the drivers' libraries, which might keep a card awake, until the next sample.
+    pub fn rest(&mut self) {
+        self.power = None;
     }
 }
 

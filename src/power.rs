@@ -119,8 +119,10 @@ pub fn estimate(
     if let Some(watts) = battery.watts {
         out.total = watts;
         out.total_measured = true;
-        // A guess must not exceed what is known to go out.
-        out.cpu = cpu.min(watts);
+        if !out.cpu_measured {
+            // A guess must not exceed what is known to go out.
+            out.cpu = cpu.min(watts);
+        }
         return out;
     }
     // Board and fans, or board and screen.
@@ -231,12 +233,13 @@ impl GpuPower {
         bus == 0 || self.amd.as_ref().is_some_and(|a| a.built_in.contains(&bus))
     }
 
-    /// PCI bus and watts of each card. Graphics inside a processor are left out, as they count
+    /// PCI bus and watts of each card, `None` until there is a first figure. Graphics inside a processor are left out, as they count
     /// towards it.
-    pub fn sample(&mut self) -> Vec<(u32, f32)> {
+    pub fn sample(&mut self) -> Vec<(u32, Option<f32>)> {
         let mut out = Vec::new();
-        out.extend(self.amd.iter().flat_map(Amd::sample));
-        out.extend(self.nvidia.iter().flat_map(Nvidia::sample));
+        let known = |(bus, watts)| (bus, Some(watts));
+        out.extend(self.amd.iter().flat_map(Amd::sample).map(known));
+        out.extend(self.nvidia.iter().flat_map(Nvidia::sample).map(known));
         out.extend(self.intel.iter_mut().flat_map(Intel::sample));
         out
     }
@@ -347,7 +350,18 @@ impl Amd {
             let query = library.function(c"ADL2_New_QueryPMLogData_Get")?;
             let destroy = library.function(c"ADL2_Main_Control_Destroy")?;
             let (mut context, mut n) = (ptr::null_mut(), 0);
-            if create(adl_alloc, 1, &mut context) != 0 || count(context, &mut n) != 0 {
+            if create(adl_alloc, 1, &mut context) != 0 {
+                return None;
+            }
+            // From here on, dropping it closes the context.
+            let mut out = Self {
+                context,
+                cards: Vec::new(),
+                built_in: Vec::new(),
+                query,
+                destroy,
+            };
+            if count(context, &mut n) != 0 {
                 return None;
             }
             let mut found = vec![mem::zeroed::<AdlAdapter>(); usize::try_from(n).ok()?];
@@ -359,14 +373,12 @@ impl Amd {
             {
                 return None;
             }
-            let mut cards: Vec<(c_int, u32)> = Vec::new();
-            let mut built_in = Vec::new();
             for a in found {
                 // Each card is listed once for every screen it could drive.
                 let Ok(bus) = u32::try_from(a.bus) else {
                     continue;
                 };
-                if cards.iter().any(|c| c.1 == bus) || built_in.contains(&bus) {
+                if out.cards.iter().any(|c| c.1 == bus) || out.built_in.contains(&bus) {
                     continue;
                 }
                 let (mut kind, mut valid) = (0, 0);
@@ -374,18 +386,12 @@ impl Amd {
                     continue;
                 }
                 if kind & valid & INTEGRATED == 0 {
-                    cards.push((a.index, bus));
+                    out.cards.push((a.index, bus));
                 } else {
-                    built_in.push(bus);
+                    out.built_in.push(bus);
                 }
             }
-            Some(Self {
-                context,
-                cards,
-                built_in,
-                query,
-                destroy,
-            })
+            Some(out)
         }
     }
 
@@ -497,6 +503,24 @@ struct IntelCard {
     domain: *mut c_void,
     bus: u32,
     last: Option<Energy>,
+    watts: Option<f32>,
+}
+
+impl IntelCard {
+    /// The average since the previous count; the first one only starts it.
+    fn update(&mut self, now: Energy) -> Option<f32> {
+        /// The counter may stand still for a while between two updates, in microseconds.
+        const STILL: u64 = 2_000_000;
+        let waits = self.last.is_some_and(|last| {
+            now.microjoules == last.microjoules
+                && now.microseconds.saturating_sub(last.microseconds) < STILL
+        });
+        if !waits {
+            let last = self.last.replace(now);
+            self.watts = last.and_then(|last| now.watts_since(last));
+        }
+        self.watts
+    }
 }
 
 /// zes_power_energy_counter_t
@@ -515,7 +539,7 @@ impl Energy {
         let energy = self.microjoules.checked_sub(last.microjoules)?;
         (1..=LONGEST)
             .contains(&time)
-            .then(|| (energy as f64 / time as f64) as f32)
+            .then_some((energy as f64 / time as f64) as f32)
     }
 }
 
@@ -613,6 +637,7 @@ impl Intel {
                             domain,
                             bus: pci.bus,
                             last: None,
+                            watts: None,
                         });
                     }
                 }
@@ -621,17 +646,13 @@ impl Intel {
         }
     }
 
-    /// Averages since the previous call; the first one only starts the count.
-    fn sample(&mut self) -> Vec<(u32, f32)> {
+    fn sample(&mut self) -> Vec<(u32, Option<f32>)> {
         let read = self.read;
         let watts = |card: &mut IntelCard| {
             let mut now = Energy::default();
             // SAFETY: a handle the library gave, and a valid out pointer.
-            if unsafe { read(card.domain, &mut now) } != 0 {
-                return None;
-            }
-            let last = card.last.replace(now)?;
-            Some((card.bus, now.watts_since(last)?))
+            let status = unsafe { read(card.domain, &mut now) };
+            (status == 0).then(|| (card.bus, card.update(now)))
         };
         self.cards.iter_mut().filter_map(watts).collect()
     }
@@ -710,6 +731,12 @@ mod tests {
         let e = estimate("i7-7700HQ", 100.0, 0.0, &reading, &Machine::default(), None);
         assert_eq!((e.total, e.total_measured, e.rest), (9.0, true, None));
         assert_eq!(e.cpu, 9.0);
+        let metered = Reading {
+            cpu_watts: Some(12.0),
+            ..reading
+        };
+        let e = estimate("", 0.0, 0.0, &metered, &Machine::default(), None);
+        assert_eq!((e.cpu, e.cpu_measured), (12.0, true), "shown as measured");
     }
 
     #[test]
@@ -781,6 +808,29 @@ mod tests {
             ..disk("NVMe", true, 50.0)
         };
         assert_eq!(disk_watts(&known), 5.0);
+    }
+
+    #[test]
+    fn a_counter_that_stands_still_does_not_mean_no_power() {
+        let mut card = IntelCard {
+            domain: ptr::null_mut(),
+            bus: 1,
+            last: None,
+            watts: None,
+        };
+        let mut at = |microjoules, microseconds| {
+            card.update(Energy {
+                microjoules,
+                microseconds,
+            })
+        };
+        assert_eq!(at(0, 0), None, "nothing to compare with");
+        assert_eq!(at(0, 500_000), None);
+        assert_eq!(at(3_000_000, 1_000_000), Some(3.0));
+        assert_eq!(at(3_000_000, 1_500_000), Some(3.0), "no news yet");
+        assert_eq!(at(9_000_000, 2_000_000), Some(6.0));
+        assert_eq!(at(9_000_000, 5_000_000), Some(0.0), "it is off");
+        assert_eq!(at(10_000_000, 90_000_000), None, "after a pause");
     }
 
     #[test]

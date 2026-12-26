@@ -342,6 +342,7 @@ fn gpu_load() -> GpuLoad {
             })
             .collect(),
         adapters: HashMap::from([(LUID.into(), adapter)]),
+        settling: false,
     }
 }
 
