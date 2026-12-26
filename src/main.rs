@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! The RustTask window: a native list that shows processes first and fills in the rest later.
 mod app;
+mod mock;
 mod paint;
 mod perf;
 mod theme;
@@ -387,7 +388,19 @@ fn secondary_action(c: Controls) {
     }
 }
 
+/// Whether the lists are invented, in which case nothing may change: services, sessions and startup
+/// entries can share a name with real ones, and "Start with Windows" belongs to the installed copy too.
+fn refuse_mock() -> bool {
+    if mock::is_on() {
+        show_notice("This is mock data, so nothing was changed.".into());
+    }
+    mock::is_on()
+}
+
 fn toggle_startup(c: Controls) {
+    if refuse_mock() {
+        return;
+    }
     let Some(entry) = with_app(|a| a.selected_startup().map(|i| i.entry.clone())).flatten() else {
         return;
     };
@@ -417,6 +430,9 @@ fn toggle_startup(c: Controls) {
 }
 
 fn control_selected_service(c: Controls, action: ServiceAction) {
+    if refuse_mock() {
+        return;
+    }
     let Some(service) = with_app(|a| a.selected_service().cloned()).flatten() else {
         return;
     };
@@ -463,6 +479,9 @@ fn go_to_details(c: Controls) {
 
 /// Asks, then ends the selected process, with everything below it if `tree`.
 fn end_selected(tree: bool) {
+    if refuse_mock() {
+        return;
+    }
     let Some(c) = CONTROLS.get() else { return };
     // The list keeps refreshing behind the question, so the targets are fixed here.
     let (own_tree, targets): (bool, Vec<(Key, String)>) = with_app(|a| {
@@ -581,6 +600,9 @@ fn restart_shell() {
 }
 
 fn end_selected_session(c: Controls, sign_off: bool) {
+    if refuse_mock() {
+        return;
+    }
     let Some(session) = with_app(|a| a.selected_session().cloned()).flatten() else {
         return;
     };
@@ -1120,6 +1142,9 @@ fn point(l: LPARAM) -> POINT {
 }
 
 fn toggle_autostart(c: Controls) {
+    if refuse_mock() {
+        return;
+    }
     let entry = Autostart::default();
     if let Err(e) = entry.set(!entry.is_on()) {
         let text = format!("Couldn't change the startup setting: {e}");
@@ -2066,6 +2091,20 @@ fn reveal_running_copy(hidden: bool) -> bool {
     false
 }
 
+/// Takes the first sample and leaves the next ones to the workers.
+fn start_app(window: HWND, hotkey: &'static str, visible: bool) -> App {
+    let mut sampler = Sampler::new();
+    let first = sampler.sample().unwrap_or_default();
+    let speed = Setting::UpdateSpeed.load().map(|s| s as usize);
+    let speed = speed.filter(|s| *s < SPEEDS.len()).unwrap_or(1);
+    let workers = Workers::start(window as isize, sampler, SPEEDS[speed].1);
+    let mut app = App::new(workers, hotkey, visible, speed);
+    app.take_snapshot(first);
+    // Rates are unknown yet, so this moment would draw as a false zero.
+    app.history.clear();
+    app
+}
+
 fn main() {
     let hidden = std::env::args().any(|a| a == "--hidden");
     if reveal_running_copy(hidden) {
@@ -2141,16 +2180,11 @@ fn main() {
             })
             .map_or("", |h| h.2);
 
-        let mut sampler = Sampler::new();
-        let first = sampler.sample().unwrap_or_default();
-        let speed = Setting::UpdateSpeed.load().map(|s| s as usize);
-        let speed = speed.filter(|s| *s < SPEEDS.len()).unwrap_or(1);
-        let workers = Workers::start(window as isize, sampler, SPEEDS[speed].1);
-        let mut app = App::new(workers, hotkey, !hidden, speed);
-        app.take_snapshot(first);
-        // Rates are unknown yet, so this moment would draw as a false zero.
-        app.history.clear();
-        APP.replace(Some(app));
+        APP.replace(Some(if mock::is_on() {
+            mock::app(HOTKEYS[0].2, !hidden)
+        } else {
+            start_app(window, hotkey, !hidden)
+        }));
         CONTROLS.set(Some(c));
         apply_theme(c);
         switch_tab(c, Tab::Processes);

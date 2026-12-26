@@ -2,6 +2,41 @@
 
 A task manager for Windows that opens almost instantly, even on a busy machine. Native Win32, written in Rust, with two dependencies (`windows-sys`, and `minisign-verify` for updates).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/processes-dark.png">
+  <img alt="The Processes tab: a cargo build open as a process tree, with CPU, memory, I/O and GPU usage" src="assets/screenshots/processes-light.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/performance-dark.png">
+  <img alt="The Performance tab: a 60-second CPU graph beside memory, disks, network and GPU" src="assets/screenshots/performance-light.png">
+</picture>
+
+<details>
+<summary>Details, Services, Startup and Users</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/details-dark.png">
+  <img alt="The Details tab: every process with its PID, user name, usage and description" src="assets/screenshots/details-light.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/services-dark.png">
+  <img alt="The Services tab: services with their PID, status and group" src="assets/screenshots/services-light.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/startup-dark.png">
+  <img alt="The Startup tab: programs that start at sign-in, enabled or disabled" src="assets/screenshots/startup-light.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/users-dark.png">
+  <img alt="The Users tab: what each signed-in user takes up" src="assets/screenshots/users-light.png">
+</picture>
+
+</details>
+
 ## Features
 
 - **Processes**: apps, background and Windows processes in trees, with status and group totals for CPU, memory, I/O and GPU
@@ -37,6 +72,16 @@ cargo build --release
 ```
 
 Run the tests with `cargo test`. They only end processes they started themselves. Debug builds keep their own settings and run beside an installed copy.
+
+### Screenshots
+
+The screenshots above use mock data from [src/mock.rs](src/mock.rs). After changing the window, retake them (needs PowerShell 7.6 or later):
+
+```powershell
+pwsh scripts/screenshots.ps1
+```
+
+Add `-Tab Processes -Theme dark` to retake just that one. To click through the mock data yourself, set `RUSTTASK_MOCK` to `light` or `dark` and run a debug build.
 
 ## Shortcuts
 

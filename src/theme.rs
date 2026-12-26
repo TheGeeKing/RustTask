@@ -240,6 +240,9 @@ impl Drop for Theme {
 }
 
 fn is_dark() -> bool {
+    if let Some(dark) = crate::mock::dark() {
+        return dark;
+    }
     let (mut light, mut size) = (1u32, 4u32);
     let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
     // SAFETY: a DWORD-sized buffer for a DWORD value; missing values leave `light` at 1.
@@ -259,6 +262,8 @@ fn is_dark() -> bool {
 
 /// Lets menus and scrollbars follow the system theme (Windows 10 1903 and later).
 pub fn allow_dark_mode() {
+    // Allow, force dark or force light.
+    let mode = crate::mock::dark().map_or(1, |dark| if dark { 2 } else { 3 });
     // SAFETY: uxtheme ordinal 135 is SetPreferredAppMode(int) since build 18362; it is undocumented,
     // so older builds, where it has another signature, are left alone.
     unsafe {
@@ -281,7 +286,7 @@ pub fn allow_dark_mode() {
             LOAD_LIBRARY_SEARCH_SYSTEM32,
         );
         if let Some(set) = GetProcAddress(uxtheme, 135 as *const u8) {
-            mem::transmute::<unsafe extern "system" fn() -> isize, SetPreferredAppMode>(set)(1);
+            mem::transmute::<unsafe extern "system" fn() -> isize, SetPreferredAppMode>(set)(mode);
         }
     }
 }

@@ -510,6 +510,18 @@ fn stands_by() {
 }
 
 #[test]
+fn mock_data_can_be_looked_at_but_not_ended() {
+    let mut stage = Stage::new("mock");
+    // In any casing: real data must not end up in a screenshot.
+    stage.env.push(("RUSTTASK_MOCK", "Dark".into()));
+    let app = stage.open("");
+    app.select_process("rustc.exe", 5302);
+    app.click(PRIMARY);
+    app.wait_status("nothing was changed");
+    app.exit();
+}
+
+#[test]
 fn every_tab_shows_its_content() {
     let stage = Stage::new("tabs");
     let app = stage.open("");

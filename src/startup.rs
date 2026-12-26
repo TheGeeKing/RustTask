@@ -19,7 +19,7 @@ pub struct Entry {
     /// For everyone on this PC; changing it takes administrator rights.
     pub machine: bool,
     /// Subkey holding its switch: `Run`, `Run32` or `StartupFolder`.
-    switch: &'static str,
+    pub switch: &'static str,
 }
 
 impl Entry {
