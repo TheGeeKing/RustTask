@@ -32,6 +32,11 @@ pub struct Proc {
     /// Bytes per second read and written, all I/O included.
     pub io: f64,
     pub threads: u32,
+    pub handles: u32,
+    /// The sign-in session it belongs to; services run in session 0.
+    pub session: u32,
+    /// Every thread is suspended, as Windows does to Store apps out of view.
+    pub suspended: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -40,6 +45,8 @@ pub struct Snapshot {
     pub cpu: f32,
     /// Processes with a window of their own: the "Apps" group.
     pub apps: HashSet<u32>,
+    /// Processes whose window stopped answering.
+    pub hung: HashSet<u32>,
 }
 
 #[repr(C)]
@@ -64,7 +71,8 @@ struct RawProc {
     _priority: i32,
     pid: usize,
     parent: usize,
-    _handles: [u32; 2],
+    handles: u32,
+    session: u32,
     _to_io: [usize; 16],
     read: i64,
     written: i64,
@@ -74,9 +82,24 @@ const _: () = assert!(std::mem::offset_of!(RawProc, pid) == 80);
 const _: () = assert!(std::mem::offset_of!(RawProc, read) == 232);
 const _: () = assert!(size_of::<RawProc>() == 256);
 
+/// SYSTEM_THREAD_INFORMATION; a process record is followed by one for each thread.
+#[repr(C)]
+struct RawThread {
+    _before: [u32; 17],
+    state: u32,
+    wait_reason: u32,
+    _pad: u32,
+}
+const _: () = assert!(size_of::<RawThread>() == 80);
+
 #[link(name = "ntdll")]
 unsafe extern "system" {
-    fn NtQuerySystemInformation(class: i32, buf: *mut u8, len: u32, need: *mut u32) -> i32;
+    pub(crate) fn NtQuerySystemInformation(
+        class: i32,
+        buf: *mut u8,
+        len: u32,
+        need: *mut u32,
+    ) -> i32;
 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -171,6 +194,16 @@ impl Sampler {
                         std::slice::from_raw_parts(raw.name.buf, usize::from(raw.name.len) / 2)
                     })
                 };
+                // SAFETY: the kernel puts `threads` records right behind the process record; both are
+                // plain numbers and 8-aligned.
+                let threads = unsafe {
+                    std::slice::from_raw_parts(
+                        ptr::from_ref(raw).add(1).cast::<RawThread>(),
+                        raw.threads as usize,
+                    )
+                };
+                const WAITING: u32 = 5;
+                const SUSPENDED: u32 = 5;
                 snap.procs.push(Proc {
                     key,
                     parent: raw.parent as u32,
@@ -179,6 +212,12 @@ impl Sampler {
                     memory: raw.private_ws.max(0) as u64,
                     io: rate,
                     threads: raw.threads,
+                    handles: raw.handles,
+                    session: raw.session,
+                    suspended: !threads.is_empty()
+                        && threads
+                            .iter()
+                            .all(|t| t.state == WAITING && t.wait_reason == SUSPENDED),
                 });
             }
             if raw.next == 0 {
@@ -186,7 +225,7 @@ impl Sampler {
             }
             offset += raw.next as usize;
         }
-        snap.apps = window_owners();
+        (snap.apps, snap.hung) = window_owners();
         self.previous = counters;
         self.at = Some(now);
         Ok(snap)
@@ -238,6 +277,8 @@ pub struct Totals {
     pub committed: u64,
     pub commit_limit: u64,
     pub cached: u64,
+    pub paged_pool: u64,
+    pub nonpaged_pool: u64,
     pub uptime_secs: u64,
 }
 
@@ -255,14 +296,17 @@ pub fn totals() -> Totals {
         committed: pages(p.CommitTotal),
         commit_limit: pages(p.CommitLimit),
         cached: pages(p.SystemCache),
+        paged_pool: pages(p.KernelPaged),
+        nonpaged_pool: pages(p.KernelNonpaged),
         uptime_secs,
     }
 }
 
-/// PIDs that own a normal, visible, titled window.
-fn window_owners() -> HashSet<u32> {
+/// PIDs that own a normal, visible, titled window, and those among them that stopped answering.
+fn window_owners() -> (HashSet<u32>, HashSet<u32>) {
+    type Found = (HashSet<u32>, HashSet<u32>);
     unsafe extern "system" fn visit(window: HWND, out: LPARAM) -> i32 {
-        // SAFETY: `out` is the set passed below; the rest only reads window state.
+        // SAFETY: `out` is the pair of sets passed below; the rest only reads window state.
         unsafe {
             let tool = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0;
             if IsWindowVisible(window) == 0
@@ -278,12 +322,16 @@ fn window_owners() -> HashSet<u32> {
             if cloaked == 0 {
                 let mut pid = 0;
                 GetWindowThreadProcessId(window, &mut pid);
-                (*(out as *mut HashSet<u32>)).insert(pid);
+                let found = &mut *(out as *mut Found);
+                found.0.insert(pid);
+                if IsHungAppWindow(window) != 0 {
+                    found.1.insert(pid);
+                }
             }
         }
         1
     }
-    let mut out = HashSet::new();
+    let mut out = Found::default();
     // SAFETY: the callback runs only during this call, while `out` is alive.
     unsafe { EnumWindows(Some(visit), &raw mut out as LPARAM) };
     out
@@ -432,6 +480,12 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+/// The text of a fixed-size buffer, up to its first NUL.
+pub(crate) fn from_wide(buf: &[u16]) -> String {
+    let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..n])
+}
+
 /// # Safety
 /// `p` must point to a NUL-terminated UTF-16 string.
 pub(crate) unsafe fn from_wide_ptr(p: *const u16) -> String {
@@ -481,7 +535,12 @@ impl Drop for Process {
 
 /// Full path of the program, when Windows lets us read it.
 pub fn image_path(key: Key) -> Option<String> {
-    let p = Process::open(key, 0).ok()?;
+    let p = match Process::open(key, 0) {
+        Ok(p) => p,
+        // Protected and elevated processes can't be opened, but the kernel still names their file.
+        Err(EndError::Denied) => return crate::hardware::image_path_by_pid(key.pid),
+        Err(_) => return None,
+    };
     let mut buf = vec![0u16; 32768];
     let mut n = buf.len() as u32;
     // SAFETY: the buffer is `n` characters long.

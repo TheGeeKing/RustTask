@@ -403,6 +403,9 @@ mod tests {
             memory,
             io: 0.0,
             threads: 1,
+            handles: 1,
+            session: 1,
+            suspended: false,
         }
     }
 
