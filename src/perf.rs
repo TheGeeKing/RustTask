@@ -1,6 +1,6 @@
 //! What the Performance tab shows: one page for each part of the machine.
 use crate::app::App;
-use snaptask::{gpu::*, hardware::*, sys::Totals};
+use rusttask::{gpu::*, hardware::*, sys::Totals};
 use std::{
     collections::{HashMap, VecDeque},
     time::{Duration, Instant},

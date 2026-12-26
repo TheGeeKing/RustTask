@@ -6,7 +6,7 @@ yanked = "deny"
 
 [licenses]
 allow = ["MIT", "Apache-2.0"]
-# SnapTask itself has no license yet.
+# RustTask itself has no license yet.
 private = { ignore = true }
 
 [bans]

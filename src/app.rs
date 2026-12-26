@@ -1,6 +1,6 @@
 //! What the window shows, independent of how it is drawn.
 use crate::{perf::*, workers::*};
-use snaptask::{control::*, gpu::*, hardware::*, model::*, settings::Setting, sys::*};
+use rusttask::{control::*, gpu::*, hardware::*, model::*, settings::Setting, sys::*};
 use std::{
     collections::{HashMap, HashSet},
     mem,

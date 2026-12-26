@@ -619,7 +619,7 @@ impl fmt::Display for EndError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Gone => f.write_str("it has already exited"),
-            Self::Denied => f.write_str("access denied (try running SnapTask as administrator)"),
+            Self::Denied => f.write_str("access denied (try running RustTask as administrator)"),
             Self::Critical => f.write_str("Windows needs it to keep running"),
             Self::Os(e) => write!(f, "Windows error {e}"),
         }

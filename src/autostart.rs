@@ -3,7 +3,7 @@ use crate::sys::wide;
 use std::{io, ptr};
 use windows_sys::Win32::{Foundation::*, System::Registry::*};
 
-const VALUE: &str = "SnapTask";
+const VALUE: &str = "RustTask";
 
 /// Where Windows keeps startup programs, and where Task Manager notes the ones it disabled.
 pub struct Autostart<'a> {
@@ -107,7 +107,7 @@ fn check(status: WIN32_ERROR) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    const ROOT: &str = "Software\\SnapTaskTest";
+    const ROOT: &str = "Software\\RustTaskTest";
 
     struct Cleanup;
     impl Drop for Cleanup {
@@ -121,8 +121,8 @@ mod tests {
     fn toggles_and_respects_task_managers_switch() {
         let _cleanup = Cleanup;
         let a = Autostart {
-            run_key: "Software\\SnapTaskTest\\Run",
-            approved_key: "Software\\SnapTaskTest\\Approved",
+            run_key: "Software\\RustTaskTest\\Run",
+            approved_key: "Software\\RustTaskTest\\Approved",
         };
         assert!(!a.is_on());
         a.set(false).expect("turning off twice is fine");

@@ -1,7 +1,7 @@
 //! Runs the updater against a small local server and files of its own.
 //!
 //! The fixtures were signed with a key made for these tests; it was thrown away afterwards.
-use snaptask::update::*;
+use rusttask::update::*;
 use std::{
     collections::HashMap,
     fs,
@@ -14,11 +14,11 @@ use std::{
 };
 
 const KEY: &str = include_str!("fixtures/test.pub");
-const SIGNATURE: &str = include_str!("fixtures/snaptask.exe.minisig");
+const SIGNATURE: &str = include_str!("fixtures/rusttask.exe.minisig");
 const OTHER_PRODUCT: &str = include_str!("fixtures/other.minisig");
 const PROGRAM: &[u8] = b"not really a program";
-const SIGNATURE_PATH: &str = "/latest/download/snaptask.exe.minisig";
-const PROGRAM_PATH: &str = "/download/v9.9.9/snaptask.exe";
+const SIGNATURE_PATH: &str = "/latest/download/rusttask.exe.minisig";
+const PROGRAM_PATH: &str = "/download/v9.9.9/rusttask.exe";
 
 /// Serves the given files and returns its address and the paths asked for so far.
 fn serve(files: Vec<(&'static str, Vec<u8>)>) -> (String, Arc<Mutex<Vec<String>>>) {
@@ -77,7 +77,7 @@ fn release(signature: &str, program: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
 struct Folder(PathBuf);
 impl Folder {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("snaptask-{name}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("rusttask-{name}-{}", std::process::id()));
         fs::create_dir_all(&path).expect("folder");
         Self(path)
     }
@@ -112,10 +112,10 @@ fn refuses_a_program_that_was_not_signed() {
 
 #[test]
 fn refuses_an_old_release_relabelled_as_new() {
-    let relabelled = SIGNATURE.replace("snaptask 9.9.9", "snaptask 9.9.8");
+    let relabelled = SIGNATURE.replace("rusttask 9.9.9", "rusttask 9.9.8");
     let files = vec![
         (SIGNATURE_PATH, relabelled.into_bytes()),
-        ("/download/v9.9.8/snaptask.exe", PROGRAM.to_vec()),
+        ("/download/v9.9.8/rusttask.exe", PROGRAM.to_vec()),
     ];
     assert!(matches!(check(files, "0.1.0"), Err(Error::Untrusted)));
 }
@@ -123,7 +123,7 @@ fn refuses_an_old_release_relabelled_as_new() {
 #[test]
 fn refuses_a_signature_from_another_key() {
     // Same algorithm and key number, different key.
-    let other = KEY.replace("kXajCuEb", "kXajCuEa");
+    let other = KEY.replace("z03HMlVR", "z03HMlVA");
     assert_ne!(other, KEY);
     let (base, _) = serve(release(SIGNATURE, PROGRAM));
     let source = Source::new(&base, &other).expect("key");
@@ -134,7 +134,7 @@ fn refuses_a_signature_from_another_key() {
 }
 
 #[test]
-fn refuses_what_is_no_snaptask_release() {
+fn refuses_what_is_no_rusttask_release() {
     for signature in [OTHER_PRODUCT, "", "<html>Sign in to the Wi-Fi</html>"] {
         let result = check(release(signature, PROGRAM), "0.1.0");
         assert!(matches!(result, Err(Error::Malformed)), "{signature}");

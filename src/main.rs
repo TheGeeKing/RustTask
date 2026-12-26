@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! The SnapTask window: a native list that shows processes first and fills in the rest later.
+//! The RustTask window: a native list that shows processes first and fills in the rest later.
 mod app;
 mod paint;
 mod perf;
@@ -8,7 +8,7 @@ mod workers;
 
 use app::*;
 use perf::Subject;
-use snaptask::{
+use rusttask::{
     autostart::Autostart,
     control::*,
     settings::Setting,
@@ -35,16 +35,16 @@ use workers::*;
 
 // A debug build runs beside an installed copy instead of handing over to it.
 const CLASS: &str = if cfg!(debug_assertions) {
-    "SnapTaskWindowDev"
+    "RustTaskWindowDev"
 } else {
-    "SnapTaskWindow"
+    "RustTaskWindow"
 };
 const INSTANCE: &str = if cfg!(debug_assertions) {
-    "SnapTaskSingleInstanceDev"
+    "RustTaskSingleInstanceDev"
 } else {
-    "SnapTaskSingleInstance"
+    "RustTaskSingleInstance"
 };
-const PERFORMANCE_CLASS: &str = "SnapTaskPerformance";
+const PERFORMANCE_CLASS: &str = "RustTaskPerformance";
 const WM_TRAY: u32 = WM_APP + 10;
 /// Sent by a second launch: show the window that already runs.
 const WM_REVEAL: u32 = WM_APP + 11;
@@ -410,7 +410,7 @@ fn toggle_startup(c: Controls) {
         }
         Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
             let text = format!(
-                "{name} starts for everyone on this PC, so changing it takes administrator rights.\n\nRun SnapTask as administrator and try again."
+                "{name} starts for everyone on this PC, so changing it takes administrator rights.\n\nRun RustTask as administrator and try again."
             );
             message_box(c.window, &text, MB_ICONWARNING);
         }
@@ -818,7 +818,7 @@ fn show_notice(text: String) {
 
 fn message_box(owner: HWND, text: &str, style: u32) -> i32 {
     // SAFETY: NUL-terminated strings that outlive the call.
-    unsafe { MessageBoxW(owner, wide(text).as_ptr(), wide("SnapTask").as_ptr(), style) }
+    unsafe { MessageBoxW(owner, wide(text).as_ptr(), wide("RustTask").as_ptr(), style) }
 }
 
 fn open_location(window: HWND) {
@@ -1140,7 +1140,7 @@ fn tray(window: HWND, add: bool) {
         hIcon: theme::app_icon(),
         ..Default::default()
     };
-    for (d, s) in data.szTip.iter_mut().zip(wide("SnapTask")) {
+    for (d, s) in data.szTip.iter_mut().zip(wide("RustTask")) {
         *d = s;
     }
     // SAFETY: the struct is complete for the flags given.
@@ -1821,7 +1821,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 }
                 let restart = restart_text();
                 let mut items = vec![
-                    Command(ID_SHOW, "Show SnapTask", MF_ENABLED),
+                    Command(ID_SHOW, "Show RustTask", MF_ENABLED),
                     Command(ID_AUTOSTART, "Start with Windows", startup),
                 ];
                 items.extend(restart.iter().map(|t| Command(ID_RESTART, t, MF_ENABLED)));
@@ -2032,7 +2032,7 @@ fn start_again() {
     unsafe { CloseHandle(RUNNING.get()) };
     let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn());
     if let Err(e) = started {
-        let text = format!("SnapTask couldn't start again: {e}");
+        let text = format!("RustTask couldn't start again: {e}");
         message_box(ptr::null_mut(), &text, MB_ICONWARNING);
     }
 }
@@ -2100,7 +2100,7 @@ fn main() {
         let window = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             class_name.as_ptr(),
-            wide("SnapTask").as_ptr(),
+            wide("RustTask").as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -2114,7 +2114,7 @@ fn main() {
         if window.is_null() {
             message_box(
                 ptr::null_mut(),
-                "SnapTask couldn't create its window.",
+                "RustTask couldn't create its window.",
                 MB_ICONERROR,
             );
             return;

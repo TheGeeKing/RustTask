@@ -73,8 +73,8 @@ jobs:
       - run: cargo build --release --locked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: snaptask-unsigned
-          path: target/release/snaptask.exe
+          name: rusttask-unsigned
+          path: target/release/rusttask.exe
           if-no-files-found: error
           retention-days: 7
 
