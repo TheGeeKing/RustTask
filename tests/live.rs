@@ -1,6 +1,7 @@
 //! Runs against the real system; only ends processes it started itself.
 use snaptask::{
     gpu::GpuMonitor,
+    hardware::{HardwareMonitor, Machine},
     model::{Extra, Forest},
     sys::*,
 };
@@ -134,4 +135,21 @@ fn reads_startup_entries_and_file_details() {
     );
     let t = totals();
     assert!(t.threads > 100 && t.committed > 0 && t.committed <= t.commit_limit);
+}
+
+#[test]
+fn reads_hardware() {
+    let m = Machine::read();
+    println!("{m:?}");
+    assert!(m.sockets >= 1 && m.cores >= m.sockets && m.logical >= m.cores);
+    assert!(m.base_mhz > 0 && m.installed > 1 << 28);
+    let mut monitor = HardwareMonitor::new();
+    monitor.open_counters();
+    monitor.sample();
+    sleep(Duration::from_millis(500));
+    let r = monitor.sample();
+    println!("{r:#?}");
+    assert_eq!(r.cores.len(), m.logical.min(64));
+    assert!(r.cores.iter().all(|c| (0.0..=100.0).contains(c)));
+    assert!(r.disks.iter().any(|d| d.system && d.size > 0));
 }

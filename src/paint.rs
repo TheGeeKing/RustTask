@@ -457,6 +457,7 @@ fn stats(a: &App) -> Vec<(&'static str, String)> {
         commit_limit,
         cached,
         uptime_secs: s,
+        ..
     } = a.totals;
     match a.graph {
         Graph::Cpu => vec![
