@@ -127,8 +127,13 @@ fn base_mhz() -> u32 {
 fn virtualization() -> bool {
     // Once a hypervisor runs, the processor hides the feature; its presence proves it is on.
     #[cfg(target_arch = "x86_64")]
-    if std::arch::x86_64::__cpuid(1).ecx >> 31 & 1 == 1 {
-        return true;
+    {
+        // SAFETY: every 64-bit processor has CPUID. Newer Rust versions call it safe already.
+        #[allow(unused_unsafe)]
+        let features = unsafe { std::arch::x86_64::__cpuid(1) };
+        if features.ecx >> 31 & 1 == 1 {
+            return true;
+        }
     }
     // SAFETY: takes a plain number.
     unsafe { IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED) != 0 }
