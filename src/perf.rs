@@ -533,7 +533,8 @@ fn gpu(a: &App, i: usize, g: &Adapter) -> Page {
         mine.filter(|p| p.percent >= 0.05).count()
     });
     stats.push(stat("Processes using it", users.to_string()));
-    if let Some(w) = load.and_then(|l| l.watts) {
+    let known = load.and_then(|l| l.watts);
+    if let Some(w) = known.filter(|_| !a.reading.battery.in_use) {
         stats.push(stat("Power", watts(w, true)));
     }
     Page {
@@ -826,8 +827,11 @@ mod tests {
             });
             assert_eq!(fact(&power(&a), "GPU"), source);
         }
+        assert_eq!(figure(&power(&a), "GPU"), "9 W");
         a.reading.battery.in_use = true;
-        assert_eq!(fact(&power(&a), "GPU"), Some("Not read on battery"));
+        let p = power(&a);
+        assert_eq!(fact(&p, "GPU"), Some("Not read on battery"));
+        assert!(p.stats.iter().all(|s| s.name != "GPU"), "an old figure");
     }
 
     #[test]

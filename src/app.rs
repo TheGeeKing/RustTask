@@ -605,8 +605,10 @@ impl App {
             self.reading = r;
             // Graphics cards are not read while the window is hidden, so the sum would be off until
             // they are again. PCs without GPU counters never have them.
-            let ready = self.gpu_at.is_some_and(|t| t >= self.shown_at)
-                || self.shown_at.elapsed() > Duration::from_secs(5);
+            let ready = match &self.gpu {
+                Some(g) => !g.settling && self.gpu_at.is_some_and(|t| t >= self.shown_at),
+                None => self.shown_at.elapsed() > Duration::from_secs(5),
+            };
             if self.visible && ready {
                 let watts = self.power().total;
                 self.history.push(Series::Power, Instant::now(), watts);
@@ -617,7 +619,11 @@ impl App {
     /// About what the whole PC draws.
     pub fn power(&self) -> Estimate {
         let cards = || self.gpu.iter().flat_map(|g| g.adapters.values());
-        let gpu = cards().filter_map(|a| a.watts).reduce(|a, b| a + b);
+        // Figures from before it was unplugged may still be around.
+        let plugged_in = !self.reading.battery.in_use;
+        let gpu = cards()
+            .filter_map(|a| a.watts.filter(|_| plugged_in))
+            .reduce(|a, b| a + b);
         let built_in = cards().filter(|a| a.built_in).flat_map(|a| &a.engines);
         // Engines such as Copy or Video Decode are small.
         let built_in = built_in
