@@ -1,5 +1,13 @@
 //! Background threads. Each leaves its latest result in [`Shared`] and pokes the window.
-use snaptask::{control::*, gpu::*, hardware::*, startup, sys::*};
+use snaptask::{
+    control::*,
+    gpu::*,
+    hardware::*,
+    settings::Setting,
+    startup,
+    sys::*,
+    update::{self, Source, Version},
+};
 use std::{
     collections::{HashMap, HashSet},
     mem, ptr,
@@ -20,6 +28,9 @@ pub const WM_HARDWARE: u32 = WM_APP + 5;
 
 const HIDDEN_EVERY: Duration = Duration::from_secs(5);
 const SERVICES_EVERY: Duration = Duration::from_secs(5);
+/// Late enough to stay out of the way of the start.
+const FIRST_UPDATE_CHECK: Duration = Duration::from_secs(30);
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What a program file says about itself. `icon` is 0 when it has none.
 #[derive(Clone, Default)]
@@ -69,6 +80,8 @@ pub struct Shared {
     pub startup: Mutex<Option<Vec<StartupItem>>>,
     /// Outcome of the last command that ran in the background.
     pub answer: Mutex<Option<String>>,
+    /// The version that takes over at the next start.
+    pub update: Mutex<Option<Version>>,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -91,6 +104,7 @@ pub struct Workers {
     gpu: Sender<Pace>,
     hardware: Sender<Pace>,
     files: Sender<Request>,
+    updates: Sender<()>,
 }
 
 // Sending to a worker fails only if its thread is gone; there is nothing left to ask then.
@@ -102,6 +116,7 @@ impl Workers {
         let (gpu_tx, gpu_rx) = channel();
         let (hardware_tx, hardware_rx) = channel();
         let (files_tx, files_rx) = channel();
+        let (updates_tx, updates_rx) = channel();
         let pace = Pace { every, now: false };
         let s = Arc::clone(&shared);
         thread::spawn(move || sample_loop(window, &s, &sampler_rx, sampler, pace));
@@ -111,6 +126,8 @@ impl Workers {
         thread::spawn(move || hardware_loop(window, &s, &hardware_rx, pace));
         let s = Arc::clone(&shared);
         thread::spawn(move || file_loop(window, &s, &files_rx));
+        let s = Arc::clone(&shared);
+        thread::spawn(move || update_loop(window, &s, &updates_rx));
         Self {
             shared,
             window,
@@ -118,6 +135,7 @@ impl Workers {
             gpu: gpu_tx,
             hardware: hardware_tx,
             files: files_tx,
+            updates: updates_tx,
         }
     }
 
@@ -140,6 +158,11 @@ impl Workers {
 
     pub fn request_tables(&self) {
         let _ = self.files.send(Request::Tables);
+    }
+
+    /// Looks for a newer release now and says how it went.
+    pub fn check_for_updates(&self) {
+        let _ = self.updates.send(());
     }
 
     /// Starts or stops a service on its own thread: Windows may take many seconds to answer.
@@ -317,6 +340,63 @@ fn file_loop(window: isize, shared: &Shared, rx: &Receiver<Request>) {
                 .collect();
             *lock(&shared.startup) = Some(items);
             notify(window, WM_DETAILS);
+        }
+    }
+}
+
+/// Whether the user lets SnapTask update itself.
+pub fn updates_itself() -> bool {
+    Setting::AutoUpdate.load() != Some(0)
+}
+
+/// Checks on its own once a day, and whenever asked. Ends once an update is in place: the next
+/// one can only follow after a restart.
+fn update_loop(window: isize, shared: &Shared, rx: &Receiver<()>) {
+    let (Some(source), Ok(exe)) = (Source::official(), std::env::current_exe()) else {
+        return;
+    };
+    let say = |text: String| {
+        *lock(&shared.answer) = Some(text);
+        notify(window, WM_ANSWER);
+    };
+    if update::clean_up(&exe) {
+        say(format!("SnapTask was updated to {}.", Version::current()));
+    }
+    let mut pause = FIRST_UPDATE_CHECK;
+    loop {
+        let asked = match rx.recv_timeout(pause) {
+            Ok(()) => true,
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        pause = UPDATE_CHECK_EVERY;
+        // The process that was replaced may have needed a moment to end.
+        update::clean_up(&exe);
+        if !asked && !updates_itself() {
+            continue;
+        }
+        let result = source.newer_than(Version::current()).and_then(|update| {
+            let Some(update) = update else {
+                return Ok(None);
+            };
+            update.install(&exe)?;
+            Ok(Some(update.version()))
+        });
+        match result {
+            Ok(Some(version)) => {
+                *lock(&shared.update) = Some(version);
+                say(format!(
+                    "SnapTask {version} is installed. Restart it from the Options menu to switch."
+                ));
+                return;
+            }
+            Ok(None) if asked => say(format!(
+                "SnapTask {} is the latest version.",
+                Version::current()
+            )),
+            Err(e) if asked => say(format!("Couldn't update SnapTask: {e}.")),
+            // Nobody asked, so a failure is not worth a message; the next check is a day away.
+            Ok(None) | Err(_) => {}
         }
     }
 }

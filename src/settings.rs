@@ -18,6 +18,8 @@ pub enum Setting {
     GroupByType,
     /// One graph for each logical processor.
     CoreGraphs,
+    /// On unless the user turned it off.
+    AutoUpdate,
 }
 
 impl Setting {
@@ -28,6 +30,7 @@ impl Setting {
             Self::UpdateSpeed => "UpdateSpeed",
             Self::GroupByType => "GroupByType",
             Self::CoreGraphs => "CoreGraphs",
+            Self::AutoUpdate => "AutoUpdate",
         }
     }
 
