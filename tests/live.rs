@@ -1,5 +1,6 @@
 //! Runs against the real system; only ends processes it started itself.
 use snaptask::{
+    control::*,
     gpu::GpuMonitor,
     hardware::{HardwareMonitor, Machine},
     model::{Extra, Forest},
@@ -152,4 +153,49 @@ fn reads_hardware() {
     assert_eq!(r.cores.len(), m.logical.min(64));
     assert!(r.cores.iter().all(|c| (0.0..=100.0).contains(c)));
     assert!(r.disks.iter().any(|d| d.system && d.size > 0));
+}
+
+#[test]
+fn changes_and_dumps_a_process() {
+    let child = Guard(
+        Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn"),
+    );
+    sleep(Duration::from_millis(300));
+    let snap = Sampler::new().sample().expect("sample");
+    let p = find(&snap, child.0.id()).expect("child listed");
+    let low = PRIORITIES[5].1;
+    set_priority(p.key, low).expect("own child");
+    assert_eq!(priority(p.key), Some(low));
+
+    let (own, all) = affinity(p.key).expect("own child");
+    assert_eq!(own, all);
+    set_affinity(p.key, 1).expect("own child");
+    assert_eq!(affinity(p.key), Some((1, all)));
+
+    let dump = create_dump(p.key, "snaptask-live-test.exe").expect("own child");
+    let head = std::fs::read(&dump).expect("dump written");
+    std::fs::remove_file(&dump).expect("dump removed");
+    assert!(head.starts_with(b"MDMP"));
+
+    let stale = Key {
+        created: p.key.created + 1,
+        ..p.key
+    };
+    assert_eq!(set_priority(stale, low), Err(EndError::Gone));
+}
+
+#[test]
+fn knows_who_is_signed_in() {
+    let snap = Sampler::new().sample().expect("sample");
+    let me = find(&snap, std::process::id()).expect("own process listed");
+    let user = user_of(me.key).expect("own user");
+    assert!(!user.is_empty());
+    // A build server may run tests in a service session, which has no user.
+    if let Some(s) = sessions().iter().find(|s| s.id == me.session) {
+        assert!(s.user.eq_ignore_ascii_case(&user), "{} / {user}", s.user);
+    }
 }
