@@ -178,7 +178,10 @@ impl Stage {
                 ptr::null(),
                 ptr::null(),
                 0,
-                CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
+                CREATE_SUSPENDED
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | DETACHED_PROCESS
+                    | NORMAL_PRIORITY_CLASS,
                 env.as_ptr().cast(),
                 wide(&self.folder.0.display().to_string()).as_ptr(),
                 &startup,
