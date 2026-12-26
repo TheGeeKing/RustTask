@@ -1,3 +1,4 @@
 # Signed or compared byte for byte.
 *.minisig -text
 *.pub -text
+*.ico binary
