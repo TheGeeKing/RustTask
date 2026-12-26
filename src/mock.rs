@@ -326,6 +326,8 @@ fn gpu_load() -> GpuLoad {
         engines: engines.map(|(name, v)| (name.into(), v)).into(),
         dedicated_used: 2 * GB + 300 * MB,
         shared_used: 210 * MB,
+        watts: Some(64.0),
+        built_in: false,
     };
     GpuLoad {
         total,
@@ -487,6 +489,7 @@ pub fn app(hotkey: &'static str, visible: bool) -> App {
         name: "Example Graphics 12GB".into(),
         dedicated: 12 * GB,
         shared: TOTAL_MEMORY / 2,
+        bus: Some(1),
     }]);
     *lock(&shared.machine) = Some(machine());
     *lock(&shared.hardware) = Some(reading(cpu));

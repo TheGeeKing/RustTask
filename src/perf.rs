@@ -684,6 +684,7 @@ mod tests {
             name: "Card".into(),
             dedicated: 0,
             shared: 0,
+            bus: None,
         }];
         let subjects: Vec<_> = pages(&a).into_iter().map(|p| p.subject).collect();
         assert_eq!(

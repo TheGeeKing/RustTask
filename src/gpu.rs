@@ -1,6 +1,7 @@
 //! GPU load and memory, per process and per adapter.
 use crate::{
     pdh::{Counter, Query},
+    power::{Battery, GpuPower},
     sys::from_wide,
 };
 use std::{collections::HashMap, ffi::c_void, ptr};
@@ -22,6 +23,10 @@ pub struct AdapterLoad {
     pub engines: HashMap<String, f32>,
     pub dedicated_used: u64,
     pub shared_used: u64,
+    /// What the card draws, when its driver says.
+    pub watts: Option<f32>,
+    /// It is a part of the processor.
+    pub built_in: bool,
 }
 
 impl AdapterLoad {
@@ -91,6 +96,9 @@ pub struct GpuMonitor {
     load: Counter,
     dedicated: Option<Counter>,
     shared: Option<Counter>,
+    power: Option<GpuPower>,
+    /// LUID and PCI bus of each card.
+    buses: Vec<(String, u32)>,
 }
 
 impl GpuMonitor {
@@ -106,6 +114,11 @@ impl GpuMonitor {
             load,
             dedicated,
             shared,
+            power: None,
+            buses: adapters()
+                .into_iter()
+                .filter_map(|a| Some((a.luid, a.bus?)))
+                .collect(),
         })
     }
 
@@ -127,6 +140,22 @@ impl GpuMonitor {
                 }
             }
         }
+        // Asking would wake a sleeping card, which costs a laptop battery time. The battery itself
+        // measures the whole PC then.
+        if Battery::read().in_use {
+            self.power = None;
+        } else {
+            let power = self.power.get_or_insert_with(GpuPower::open);
+            for (luid, bus) in &self.buses {
+                let adapter = load.adapters.entry(luid.clone()).or_default();
+                adapter.built_in = power.built_in(*bus);
+            }
+            for (bus, watts) in power.sample() {
+                if let Some((luid, _)) = self.buses.iter().find(|b| b.1 == bus) {
+                    load.adapters.entry(luid.clone()).or_default().watts = Some(watts);
+                }
+            }
+        }
         Some(load)
     }
 }
@@ -139,6 +168,8 @@ pub struct Adapter {
     pub name: String,
     pub dedicated: u64,
     pub shared: u64,
+    /// Its PCI bus; `None` when it is virtual.
+    pub bus: Option<u32>,
 }
 
 /// The graphics cards of this PC, in the order Windows numbers them.
@@ -157,11 +188,14 @@ pub fn adapters() -> Vec<Adapter> {
         let mut kind = 0u32;
         let mut names = D3DKMT_ADAPTERREGISTRYINFO::default();
         let mut size = D3DKMT_SEGMENTSIZEINFO::default();
+        let mut address = D3DKMT_ADAPTERADDRESS::default();
+        let placed;
         // SAFETY: each buffer is the struct its query type documents; the handle is closed once.
         unsafe {
             let known = query_adapter(a.hAdapter, KMTQAITYPE_ADAPTERTYPE, &mut kind);
             query_adapter(a.hAdapter, KMTQAITYPE_ADAPTERREGISTRYINFO, &mut names);
             query_adapter(a.hAdapter, KMTQAITYPE_GETSEGMENTSIZE, &mut size);
+            placed = query_adapter(a.hAdapter, KMTQAITYPE_ADAPTERADDRESS, &mut address);
             D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER {
                 hAdapter: a.hAdapter,
             });
@@ -178,6 +212,7 @@ pub fn adapters() -> Vec<Adapter> {
             name: from_wide(&names.AdapterString),
             dedicated: size.DedicatedVideoMemorySize,
             shared: size.SharedSystemMemorySize,
+            bus: (placed && address.BusNumber != u32::MAX).then_some(address.BusNumber),
         });
     }
     out
