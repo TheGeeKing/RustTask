@@ -383,6 +383,8 @@ pub struct Service {
     /// Zero when it is not running.
     pub pid: u32,
     pub state: u32,
+    /// The shared host it runs in, such as `netsvcs`; empty when it has its own program.
+    pub group: String,
 }
 
 impl Service {
@@ -433,6 +435,7 @@ pub fn services() -> Vec<Service> {
                 display: from_wide_ptr(s.lpDisplayName),
                 pid: s.ServiceStatusProcess.dwProcessId,
                 state: s.ServiceStatusProcess.dwCurrentState,
+                group: String::new(),
             }));
             if ok != 0 || n == 0 {
                 break;
@@ -441,6 +444,43 @@ pub fn services() -> Vec<Service> {
         CloseServiceHandle(scm);
     }
     out
+}
+
+/// The group a service shares its host process with, or an empty string.
+pub fn service_group(name: &str) -> String {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let key = format!("SYSTEM\\CurrentControlSet\\Services\\{name}");
+    let bytes = crate::autostart::read(HKEY_LOCAL_MACHINE, &key, "ImagePath", RRF_RT_REG_SZ)
+        .unwrap_or_default();
+    let text: Vec<u16> = bytes
+        .as_chunks()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes(*b))
+        .collect();
+    group_in(&from_wide(&text)).to_string()
+}
+
+/// `netsvcs` in `C:\Windows\system32\svchost.exe -k netsvcs -p`.
+fn group_in(command: &str) -> &str {
+    let mut words = command.split_whitespace().skip_while(|w| *w != "-k");
+    words.nth(1).unwrap_or_default()
+}
+
+/// Stops a service, waits for it, and starts it again.
+///
+/// # Errors
+/// Returns the Windows error of the step that failed, or a timeout after 30 seconds.
+pub fn restart_service(name: &str) -> std::io::Result<()> {
+    control_service(name, false)?;
+    for _ in 0..120 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        match control_service(name, true) {
+            Err(e) if e.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING as i32) => {}
+            result => return result,
+        }
+    }
+    Err(std::io::ErrorKind::TimedOut.into())
 }
 
 /// Asks a service to start or stop. Starting can take many seconds, so keep it off the UI thread.
@@ -499,11 +539,11 @@ pub(crate) unsafe fn from_wide_ptr(p: *const u16) -> String {
     }
 }
 
-struct Process(HANDLE);
+pub(crate) struct Process(pub(crate) HANDLE);
 
 impl Process {
     /// Opens the process only if it is still the one `key` names.
-    fn open(key: Key, access: u32) -> Result<Self, EndError> {
+    pub(crate) fn open(key: Key, access: u32) -> Result<Self, EndError> {
         // SAFETY: plain FFI calls; the handle is owned by the returned value.
         unsafe {
             let h = OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, 0, key.pid);
@@ -548,7 +588,12 @@ pub fn image_path(key: Key) -> Option<String> {
     (ok != 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
 }
 
-/// Why a process could not be ended.
+/// The error of the Windows call that just failed.
+pub(crate) fn last_error() -> EndError {
+    EndError::last()
+}
+
+/// Why a process could not be ended or changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndError {
     /// It has already exited, or its PID now belongs to another process.
@@ -621,4 +666,16 @@ pub fn end_process(key: Key) -> Result<(), EndError> {
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_service_group() {
+        let host = r"C:\Windows\system32\svchost.exe -k netsvcs -p";
+        assert_eq!(group_in(host), "netsvcs");
+        assert_eq!(group_in(r"C:\Windows\System32\spoolsv.exe"), "");
+    }
 }
