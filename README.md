@@ -51,6 +51,7 @@ A task manager for Windows that opens almost instantly, even on a busy machine. 
 - End a process or its whole tree; processes Windows can't run without are refused
 - Create dump files, open file locations and properties, search online, run a new task
 - Choice of update speed, always on top, hide when minimized
+- Opens with Ctrl+Shift+Esc in place of Task Manager
 - Global hotkey, tray icon and an optional "Start with Windows"
 - Follows the Windows light or dark setting
 - Updates itself from signed releases
@@ -89,6 +90,7 @@ Add `-Tab Processes -Theme dark` to retake just that one. To click through the m
 
 | Keys | Action |
 |---|---|
+| Ctrl+Shift+Esc | Show or hide, in place of Task Manager |
 | Win+Shift+Esc | Show or hide (Ctrl+Shift+F12 if another app has it) |
 | Ctrl+Tab | Next tab |
 | Ctrl+F, or just type | Search |
@@ -100,9 +102,12 @@ Add `-Tab Processes -Theme dark` to retake just that one. To click through the m
 
 Closing the window keeps RustTask in the tray. Right-click its icon to exit.
 
+RustTask takes Ctrl+Shift+Esc while it runs. Options > Open with Ctrl+Shift+Esc turns that off.
+
 ## Limits
 
 - Most services, elevated processes and all-user startup entries need RustTask to run as administrator.
+- Ctrl+Shift+Esc still opens Task Manager while a program that runs as administrator has the focus, unless RustTask does too. Ctrl+Alt+Del and the taskbar menu always lead to Task Manager.
 - I/O counts everything a process reads and writes, not only disk.
 - Power is approximate. Graphics cards report theirs through their driver; some, such as Intel's, count only the chip and not the rest of the card. The processor, with any graphics inside it, is measured only where Windows 11 has an energy meter for it; otherwise it is estimated from its name, load and clock speed. Disks count by how busy they are, and the remaining parts with typical figures. A laptop running on battery shows what the battery measures instead, if it does. External screens are not included, nor are cards whose driver reports nothing.
 - There is no network column, startup impact or app history: Windows only gives those to administrators.

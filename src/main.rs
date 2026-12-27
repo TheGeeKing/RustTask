@@ -4,6 +4,7 @@ mod app;
 mod mock;
 mod paint;
 mod perf;
+mod takeover;
 mod theme;
 mod workers;
 
@@ -21,6 +22,7 @@ use std::{
     collections::HashMap,
     ptr,
 };
+use takeover::Takeover;
 use theme::Theme;
 use windows_sys::Win32::{
     Foundation::*,
@@ -74,6 +76,7 @@ const ID_SIGN_OFF: usize = 45;
 const ID_RESOURCE_MONITOR: usize = 46;
 const ID_GRAPH_WHOLE: usize = 47;
 const ID_GRAPH_CORES: usize = 48;
+const ID_TASK_MANAGER_KEYS: usize = 54;
 const ID_AUTO_UPDATE: usize = 55;
 const ID_UPDATE: usize = 56;
 const ID_RESTART: usize = 57;
@@ -123,6 +126,7 @@ thread_local! {
     static RESTART: Cell<bool> = const { Cell::new(false) };
     /// Marks this copy as the running one.
     static RUNNING: Cell<HANDLE> = const { Cell::new(ptr::null_mut()) };
+    static TAKEOVER: RefCell<Option<Takeover>> = const { RefCell::new(None) };
 }
 
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -977,6 +981,11 @@ fn open_menu(c: Controls, which: usize) {
                 "Start with Windows",
                 checked(Autostart::default().is_on()),
             ),
+            Command(
+                ID_TASK_MANAGER_KEYS,
+                "Open with Ctrl+Shift+Esc",
+                checked(takes_keys()),
+            ),
             Line,
             Command(
                 ID_AUTO_UPDATE,
@@ -1213,6 +1222,26 @@ fn toggle_autostart(c: Controls) {
     if let Err(e) = entry.set(!entry.is_on()) {
         let text = format!("Couldn't change the startup setting: {e}");
         message_box(c.window, &text, MB_ICONWARNING);
+    }
+}
+
+fn takes_keys() -> bool {
+    Setting::TaskManagerKeys.load() != Some(0)
+}
+
+/// Takes Ctrl+Shift+Esc or gives it back, as the user chose. Returns false if it isn't to be had.
+fn apply_keys(window: HWND) -> bool {
+    let wanted = takes_keys();
+    // Lets go of the keys first; asking for them twice would fail.
+    TAKEOVER.take();
+    TAKEOVER.set(wanted.then(|| Takeover::start(window)).flatten());
+    !wanted || TAKEOVER.with_borrow(Option::is_some)
+}
+
+fn toggle_keys(c: Controls) {
+    Setting::TaskManagerKeys.save(u32::from(!takes_keys()));
+    if !mock::is_on() && !apply_keys(c.window) {
+        show_notice("Couldn't take over Ctrl+Shift+Esc. Another copy may have it.".into());
     }
 }
 
@@ -1826,6 +1855,7 @@ fn on_command(c: Controls, w: WPARAM) {
         (ID_LOCATE, _) => open_location(c.window),
         (ID_SHOW, _) => show_window(c),
         (ID_AUTOSTART, _) => toggle_autostart(c),
+        (ID_TASK_MANAGER_KEYS, _) => toggle_keys(c),
         (ID_AUTO_UPDATE, _) => Setting::AutoUpdate.save(u32::from(!updates_itself())),
         (ID_UPDATE, _) => {
             show_notice("Checking for updates…".into());
@@ -1893,7 +1923,12 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             }
             return 1;
         }
-        WM_READY => tray(window, true),
+        WM_READY => {
+            tray(window, true);
+            if !mock::is_on() {
+                apply_keys(window);
+            }
+        }
         WM_REVEAL => show_window(c),
         WM_HOTKEY => {
             // SAFETY: reads window state only.
@@ -2002,6 +2037,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_CLOSE => hide_window(c),
         WM_DESTROY => {
             tray(window, false);
+            TAKEOVER.take();
             // SAFETY: ends this thread's message loop.
             unsafe { PostQuitMessage(0) };
         }
