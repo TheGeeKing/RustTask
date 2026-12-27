@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/TheGeeKing/RustTask/compare/v1.0.0...v1.1.0) (2026-12-27)
+
+
+### Features
+
+* **performance:** show about how much power the PC draws ([#5](https://github.com/TheGeeKing/RustTask/issues/5)) ([4bdab39](https://github.com/TheGeeKing/RustTask/commit/4bdab392e489ae55cc20651dc2b084cde9517b5f))
+
 ## 1.0.0 (2026-12-26)
 
 
