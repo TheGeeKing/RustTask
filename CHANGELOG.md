@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/TheGeeKing/RustTask/compare/v1.1.0...v1.2.0) (2026-12-27)
+
+
+### Features
+
+* **details:** show the chain of programs that started a process ([#7](https://github.com/TheGeeKing/RustTask/issues/7)) ([a75a4dc](https://github.com/TheGeeKing/RustTask/commit/a75a4dca1dc21d9fa4a931fb008c3d1409c218bf))
+
 ## [1.1.0](https://github.com/TheGeeKing/RustTask/compare/v1.0.0...v1.1.0) (2026-12-27)
 
 
