@@ -43,6 +43,7 @@ const DUMP: usize = 40;
 const UPDATE: usize = 56;
 const RESTART: usize = 57;
 const PRIORITY_BELOW_NORMAL: usize = 64;
+const ROUTE: usize = 200;
 
 const PROCESSES: i32 = 0;
 const PERFORMANCE: i32 = 1;
@@ -518,6 +519,27 @@ fn mock_data_can_be_looked_at_but_not_ended() {
     app.select_process("rustc.exe", 5302);
     app.click(PRIMARY);
     app.wait_status("nothing was changed");
+    app.exit();
+}
+
+#[test]
+fn a_process_leads_to_what_started_it() {
+    let mut stage = Stage::new("route");
+    stage.env.push(("RUSTTASK_MOCK", "light".into()));
+    let app = stage.open("");
+    // explorer > terminal > powershell (5108) > cargo > rustc
+    app.select_process("rustc.exe", 5302);
+    app.command(ROUTE + 2);
+    // The search is gone, or it would hide where we are going.
+    wait("the whole list", || (app.lines() > 20).then_some(()));
+    let selected = || {
+        let from = usize::MAX;
+        let what = LVNI_SELECTED as isize;
+        let line = send(app.control(LIST), LVM_GETNEXTITEM, from, what);
+        (line < app.lines()).then(|| app.cell(line, 1))
+    };
+    let pid = wait("a selection", selected);
+    assert_eq!(pid, "5108");
     app.exit();
 }
 

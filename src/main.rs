@@ -82,6 +82,9 @@ const ID_SPEED: usize = 50;
 const ID_PRIORITY: usize = 60;
 const ID_ALL_PROCESSORS: usize = 99;
 const ID_PROCESSOR: usize = 100;
+/// The selected process, followed by what started it, step by step.
+const ID_ROUTE: usize = 200;
+const ROUTE_MAX: usize = 64;
 
 const MENUS: [&str; 3] = ["File", "Options", "View"];
 
@@ -465,7 +468,27 @@ fn go_to_details(c: Controls) {
             .map(|p| p.key);
         a.selected.or(owner)
     });
-    let Some(key) = key.flatten() else { return };
+    if let Some(key) = key.flatten() {
+        show_details(c, key);
+    }
+}
+
+/// Goes to the program that many steps above the selected one, if it still runs.
+fn go_to_starter(c: Controls, steps: usize) {
+    let key = with_app(|a| {
+        a.selected_route()
+            .iter()
+            .rev()
+            .nth(steps.checked_sub(1)?)?
+            .1
+    });
+    if let Some(key) = key.flatten() {
+        show_details(c, key);
+    }
+}
+
+/// Selects a process on the Details tab.
+fn show_details(c: Controls, key: Key) {
     // A search could hide the row we are going to.
     set_text(c.search, "");
     with_app(|a| {
@@ -868,6 +891,7 @@ fn open_location(window: HWND) {
     };
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum Item<'a> {
     Command(usize, &'a str, MENU_ITEM_FLAGS),
     Line,
@@ -994,6 +1018,42 @@ fn open_menu(c: Controls, which: usize) {
     );
 }
 
+/// The programs that led to the selected process and the process itself, each a step further in, and
+/// whether they still run.
+fn route_lines(a: &App) -> Vec<(String, bool)> {
+    let Some(p) = a.selected_proc() else {
+        return Vec::new();
+    };
+    let own = (format!("{} ({})", p.name, p.key.pid), Some(p.key));
+    let route = a.selected_route().into_iter().chain([own]);
+    route
+        .enumerate()
+        .map(|(depth, (name, key))| {
+            // A single "&" would underline the letter after it.
+            let name = name.replace('&', "&&");
+            let branch = if depth == 0 { "" } else { "└ " };
+            let indent = "     ".repeat(depth.saturating_sub(1));
+            (format!("{indent}{branch}{name}"), key.is_some())
+        })
+        .collect()
+}
+
+/// The "Started by" menu; nothing if no program led to the selected process.
+fn started_by(route: &[(String, bool)]) -> Option<Item<'_>> {
+    if route.len() < 2 {
+        return None;
+    }
+    let steps = route.iter().rev().enumerate().take(ROUTE_MAX);
+    let mut list: Vec<_> = steps
+        .map(|(step, (text, runs))| {
+            let flags = enabled(*runs) | checked(step == 0);
+            Command(ID_ROUTE + step, text, flags)
+        })
+        .collect();
+    list.reverse();
+    Some(Menu("Started by", list))
+}
+
 fn context_menu(c: Controls, l: LPARAM) {
     let Some((tab, line, buttons, tree)) = with_app(|a| {
         a.selected_line()
@@ -1032,6 +1092,7 @@ fn context_menu(c: Controls, l: LPARAM) {
     let mut items = Vec::new();
     // Filled below; declared here so that the menu can borrow the text.
     let processors: Vec<String>;
+    let route = with_app(|a| route_lines(a)).unwrap_or_default();
     match tab {
         Tab::Performance => return,
         Tab::Processes => {
@@ -1050,6 +1111,7 @@ fn context_menu(c: Controls, l: LPARAM) {
                 Line,
                 Command(ID_GO_TO_DETAILS, "Go to details", MF_ENABLED),
             ]);
+            items.extend(started_by(&route));
             items.extend(about());
         }
         Tab::Details => {
@@ -1091,6 +1153,7 @@ fn context_menu(c: Controls, l: LPARAM) {
             }
             items.extend([Line, Command(ID_DUMP, "Create dump file", MF_ENABLED), Line]);
             items.extend(about());
+            items.extend(started_by(&route));
             items.push(Command(ID_GO_TO_SERVICE, "Go to service", enabled(serves)));
         }
         Tab::Startup => {
@@ -1737,6 +1800,9 @@ fn on_command(c: Controls, w: WPARAM) {
         (id, _) if (ID_PROCESSOR..ID_PROCESSOR + usize::BITS as usize).contains(&id) => {
             toggle_processor(Some(id - ID_PROCESSOR));
         }
+        (id, _) if (ID_ROUTE..ID_ROUTE + ROUTE_MAX).contains(&id) => {
+            go_to_starter(c, id - ID_ROUTE);
+        }
         (ID_DUMP, _) => dump_selected(),
         (ID_SEARCH_ONLINE, _) => search_online(c.window),
         (ID_PROPERTIES, _) => show_properties(c.window),
@@ -2217,5 +2283,34 @@ fn main() {
     }
     if RESTART.get() {
         start_again();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use app::tests::{app, proc, snapshot};
+
+    #[test]
+    fn started_by_lists_the_programs_down_to_the_selected_one() {
+        let mut a = app(Tab::Details);
+        let mut next = snapshot();
+        next.procs[1].name = "R&D.exe".into();
+        next.procs.push(proc(40, 20, "java.exe", 90.0, 1));
+        a.take_snapshot(next.clone());
+        next.procs.remove(1);
+        a.take_snapshot(next);
+        a.select(Some(0));
+        let lines = route_lines(&a);
+        let list = vec![
+            Command(ID_ROUTE + 2, "editor.exe (10)", MF_ENABLED),
+            Command(ID_ROUTE + 1, "└ R&&D.exe (exited)", MF_GRAYED),
+            Command(ID_ROUTE, "     └ java.exe (40)", MF_CHECKED),
+        ];
+        assert_eq!(started_by(&lines), Some(Menu("Started by", list)));
+
+        // Nothing started this one.
+        a.selected = Some(proc(10, 0, "", 0.0, 1).key);
+        assert_eq!(started_by(&route_lines(&a)), None);
     }
 }

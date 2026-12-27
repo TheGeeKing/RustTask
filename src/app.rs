@@ -160,6 +160,14 @@ pub struct Buttons {
     pub secondary: Option<(&'static str, bool)>,
 }
 
+/// A program on the way from the first one to a process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Starter {
+    /// Nothing if it was gone before it could be seen.
+    key: Option<Key>,
+    name: String,
+}
+
 pub struct App {
     pub tab: Tab,
     /// The page open on the Performance tab.
@@ -191,6 +199,8 @@ pub struct App {
     pub files: HashMap<Key, FileInfo>,
     pub services: Vec<Service>,
     pub startup: Vec<StartupItem>,
+    /// What led to each process, the oldest first; kept for when those programs exit.
+    routes: HashMap<Key, Vec<Starter>>,
     pub expanded: HashSet<Key>,
     pub selected: Option<Key>,
     pub selected_id: Option<String>,
@@ -233,6 +243,7 @@ impl App {
             files: HashMap::new(),
             services: Vec::new(),
             startup: Vec::new(),
+            routes: HashMap::new(),
             expanded: HashSet::new(),
             selected: None,
             selected_id: None,
@@ -452,6 +463,23 @@ impl App {
         Some(&self.forest.procs[self.forest.find(key)?])
     }
 
+    /// What led to the selected process, the oldest first: names, and keys of those still running.
+    pub fn selected_route(&self) -> Vec<(String, Option<Key>)> {
+        let route = self.selected_proc().and_then(|p| self.routes.get(&p.key));
+        route
+            .into_iter()
+            .flatten()
+            .map(|s| {
+                let key = s.key.filter(|k| self.forest.find(*k).is_some());
+                let name = match key {
+                    Some(key) => format!("{} ({})", s.name, key.pid),
+                    None => format!("{} (exited)", s.name),
+                };
+                (name, key)
+            })
+            .collect()
+    }
+
     /// The Explorer behind the taskbar is selected; ending it makes little sense, restarting does.
     pub fn is_shell_selected(&self) -> bool {
         self.tab == Tab::Processes
@@ -537,11 +565,40 @@ impl App {
     }
 
     fn load(&mut self, procs: Vec<Proc>) {
-        self.forest = Forest::new(procs, &self.extra);
+        let before = mem::replace(&mut self.forest, Forest::new(procs, &self.extra));
         let forest = &self.forest;
         self.files.retain(|k, _| forest.find(*k).is_some());
         self.extra.titles.retain(|k, _| forest.find(*k).is_some());
         self.extra.users.retain(|k, _| forest.find(*k).is_some());
+        // Parents come first, so their own routes are there already.
+        for (i, p) in forest.procs.iter().enumerate() {
+            if self.routes.contains_key(&p.key) {
+                continue;
+            }
+            // It may have exited since the last snapshot, right after starting this one.
+            let parent = forest.parent(i).or_else(|| {
+                let mut older = before.procs.iter().rev().filter(|o| o.key < p.key);
+                older.find(|o| o.key.pid == p.parent)
+            });
+            let route = if let Some(parent) = parent {
+                let mut route = self.routes.get(&parent.key).cloned().unwrap_or_default();
+                route.push(Starter {
+                    key: Some(parent.key),
+                    name: parent.name.clone(),
+                });
+                route
+            } else if p.parent == 0 {
+                Vec::new()
+            } else {
+                vec![Starter {
+                    key: None,
+                    name: "Unknown program".into(),
+                }]
+            };
+            self.routes.insert(p.key, route);
+        }
+        // Only now: the route of a program that just exited may have been needed above.
+        self.routes.retain(|k, _| forest.find(*k).is_some());
         self.expanded.retain(|k| forest.find(*k).is_some());
         self.rebuild();
     }
@@ -812,7 +869,7 @@ fn magnitude(cell: &str) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -823,7 +880,7 @@ mod tests {
         assert_eq!(magnitude("7-Zip"), 0);
     }
 
-    fn proc(pid: u32, parent: u32, name: &str, cpu: f32, session: u32) -> Proc {
+    pub fn proc(pid: u32, parent: u32, name: &str, cpu: f32, session: u32) -> Proc {
         Proc {
             key: Key {
                 created: i64::from(pid),
@@ -849,7 +906,7 @@ mod tests {
             .collect()
     }
 
-    fn snapshot() -> Snapshot {
+    pub fn snapshot() -> Snapshot {
         Snapshot {
             procs: vec![
                 proc(10, 0, "editor.exe", 1.0, 1),
@@ -862,7 +919,7 @@ mod tests {
         }
     }
 
-    fn app(tab: Tab) -> App {
+    pub fn app(tab: Tab) -> App {
         let mut a = App::new(Workers::idle(), "", true, 1);
         // Not whatever this PC has saved.
         a.by_type = true;
@@ -929,6 +986,67 @@ mod tests {
         assert!(a.selected_proc().is_none());
         assert!(a.selected_tree().is_empty());
         assert_eq!(a.buttons().primary, Some(("End task", false)));
+    }
+
+    #[test]
+    fn the_route_to_a_process_outlives_the_programs_on_it() {
+        let mut a = app(Tab::Details);
+        let mut next = snapshot();
+        // editor > helper > java, and a program whose starter was never seen.
+        next.procs.push(proc(40, 20, "java.exe", 90.0, 1));
+        next.procs.push(proc(50, 7, "orphan.exe", 80.0, 1));
+        a.take_snapshot(next.clone());
+        let names = |a: &App| -> Vec<_> { a.selected_route().into_iter().map(|r| r.0).collect() };
+        a.select(Some(0));
+        assert_eq!(names(&a), ["editor.exe (10)", "helper.exe (20)"]);
+        a.select(Some(1));
+        assert_eq!(names(&a), ["Unknown program (exited)"]);
+        a.select(Some(4));
+        assert!(names(&a).is_empty(), "nothing started the first one");
+
+        a.select(Some(0));
+        next.procs.remove(1);
+        // Twice, as every snapshot replaces the one before.
+        a.take_snapshot(next.clone());
+        // Its PID may go to another program.
+        next.procs.push(proc(20, 0, "other.exe", 0.0, 1));
+        next.procs.last_mut().expect("pushed").key.created = 60;
+        a.take_snapshot(next);
+        assert_eq!(names(&a), ["editor.exe (10)", "helper.exe (exited)"]);
+        assert_eq!(a.selected_route()[1].1, None);
+    }
+
+    #[test]
+    fn a_program_that_exits_right_after_starting_another_is_on_the_route() {
+        let mut a = app(Tab::Details);
+        let mut next = snapshot();
+        next.procs.remove(1);
+        next.procs.push(proc(40, 20, "java.exe", 90.0, 1));
+        // Its PID already belongs to a program younger than the one it started.
+        next.procs.push(proc(20, 0, "other.exe", 0.0, 1));
+        next.procs.last_mut().expect("pushed").key.created = 60;
+        a.take_snapshot(next.clone());
+        a.select(Some(0));
+        let route = [
+            (
+                "editor.exe (10)".to_string(),
+                Some(proc(10, 0, "", 0.0, 1).key),
+            ),
+            ("helper.exe (exited)".to_string(), None),
+        ];
+        assert_eq!(a.selected_route(), route);
+        a.take_snapshot(next.clone());
+        assert_eq!(a.selected_route(), route, "remembered");
+
+        // The PID of a program seen before, but younger than what it would have started.
+        next.procs.retain(|p| p.key.pid != 20);
+        next.procs.push(proc(50, 20, "orphan.exe", 95.0, 1));
+        a.take_snapshot(next);
+        a.select(Some(0));
+        assert_eq!(
+            a.selected_route(),
+            [("Unknown program (exited)".into(), None)]
+        );
     }
 
     #[test]
