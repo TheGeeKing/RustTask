@@ -565,18 +565,22 @@ impl App {
     }
 
     fn load(&mut self, procs: Vec<Proc>) {
-        self.forest = Forest::new(procs, &self.extra);
+        let before = mem::replace(&mut self.forest, Forest::new(procs, &self.extra));
         let forest = &self.forest;
         self.files.retain(|k, _| forest.find(*k).is_some());
         self.extra.titles.retain(|k, _| forest.find(*k).is_some());
         self.extra.users.retain(|k, _| forest.find(*k).is_some());
-        self.routes.retain(|k, _| forest.find(*k).is_some());
         // Parents come first, so their own routes are there already.
         for (i, p) in forest.procs.iter().enumerate() {
             if self.routes.contains_key(&p.key) {
                 continue;
             }
-            let route = if let Some(parent) = forest.parent(i) {
+            // It may have exited since the last snapshot, right after starting this one.
+            let parent = forest.parent(i).or_else(|| {
+                let mut older = before.procs.iter().rev().filter(|o| o.key < p.key);
+                older.find(|o| o.key.pid == p.parent)
+            });
+            let route = if let Some(parent) = parent {
                 let mut route = self.routes.get(&parent.key).cloned().unwrap_or_default();
                 route.push(Starter {
                     key: Some(parent.key),
@@ -593,6 +597,8 @@ impl App {
             };
             self.routes.insert(p.key, route);
         }
+        // Only now: the route of a program that just exited may have been needed above.
+        self.routes.retain(|k, _| forest.find(*k).is_some());
         self.expanded.retain(|k| forest.find(*k).is_some());
         self.rebuild();
     }
@@ -863,7 +869,7 @@ fn magnitude(cell: &str) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -874,7 +880,7 @@ mod tests {
         assert_eq!(magnitude("7-Zip"), 0);
     }
 
-    fn proc(pid: u32, parent: u32, name: &str, cpu: f32, session: u32) -> Proc {
+    pub fn proc(pid: u32, parent: u32, name: &str, cpu: f32, session: u32) -> Proc {
         Proc {
             key: Key {
                 created: i64::from(pid),
@@ -900,7 +906,7 @@ mod tests {
             .collect()
     }
 
-    fn snapshot() -> Snapshot {
+    pub fn snapshot() -> Snapshot {
         Snapshot {
             procs: vec![
                 proc(10, 0, "editor.exe", 1.0, 1),
@@ -913,7 +919,7 @@ mod tests {
         }
     }
 
-    fn app(tab: Tab) -> App {
+    pub fn app(tab: Tab) -> App {
         let mut a = App::new(Workers::idle(), "", true, 1);
         // Not whatever this PC has saved.
         a.by_type = true;
@@ -1008,6 +1014,39 @@ mod tests {
         a.take_snapshot(next);
         assert_eq!(names(&a), ["editor.exe (10)", "helper.exe (exited)"]);
         assert_eq!(a.selected_route()[1].1, None);
+    }
+
+    #[test]
+    fn a_program_that_exits_right_after_starting_another_is_on_the_route() {
+        let mut a = app(Tab::Details);
+        let mut next = snapshot();
+        next.procs.remove(1);
+        next.procs.push(proc(40, 20, "java.exe", 90.0, 1));
+        // Its PID already belongs to a program younger than the one it started.
+        next.procs.push(proc(20, 0, "other.exe", 0.0, 1));
+        next.procs.last_mut().expect("pushed").key.created = 60;
+        a.take_snapshot(next.clone());
+        a.select(Some(0));
+        let route = [
+            (
+                "editor.exe (10)".to_string(),
+                Some(proc(10, 0, "", 0.0, 1).key),
+            ),
+            ("helper.exe (exited)".to_string(), None),
+        ];
+        assert_eq!(a.selected_route(), route);
+        a.take_snapshot(next.clone());
+        assert_eq!(a.selected_route(), route, "remembered");
+
+        // The PID of a program seen before, but younger than what it would have started.
+        next.procs.retain(|p| p.key.pid != 20);
+        next.procs.push(proc(50, 20, "orphan.exe", 95.0, 1));
+        a.take_snapshot(next);
+        a.select(Some(0));
+        assert_eq!(
+            a.selected_route(),
+            [("Unknown program (exited)".into(), None)]
+        );
     }
 
     #[test]
