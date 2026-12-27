@@ -145,6 +145,8 @@ pub struct Forest {
     pub titles: Vec<String>,
     /// Lowercase title, name, PID and services: what the search looks through.
     haystacks: Vec<String>,
+    /// The process that started each one, launchers included, while it still runs.
+    parents: Vec<Option<usize>>,
     children: Vec<Vec<usize>>,
     roots: Vec<usize>,
     own: Vec<Usage>,
@@ -172,12 +174,15 @@ impl Forest {
         let n = procs.len();
         let mut children = vec![Vec::new(); n];
         let mut roots = Vec::new();
-        for (i, p) in procs.iter().enumerate() {
-            // A "parent" younger than its child is a reused PID.
-            match by_pid.get(&p.parent) {
-                Some(&parent) if parent < i && !is_launcher(&procs[parent].name) => {
-                    children[parent].push(i)
-                }
+        // A "parent" younger than its child is a reused PID.
+        let parents: Vec<Option<usize>> = procs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| by_pid.get(&p.parent).copied().filter(|&parent| parent < i))
+            .collect();
+        for (i, parent) in parents.iter().enumerate() {
+            match *parent {
+                Some(parent) if !is_launcher(&procs[parent].name) => children[parent].push(i),
                 _ => roots.push(i),
             }
         }
@@ -273,6 +278,7 @@ impl Forest {
             procs,
             titles,
             haystacks,
+            parents,
             children,
             roots,
             own,
@@ -288,6 +294,11 @@ impl Forest {
 
     pub fn user(&self, index: usize) -> &str {
         &self.users[index]
+    }
+
+    /// The process that started this one, if it still runs.
+    pub fn parent(&self, index: usize) -> Option<&Proc> {
+        self.parents[index].map(|i| &self.procs[i])
     }
 
     /// "Not responding", "Suspended" or nothing.

@@ -47,6 +47,7 @@ A task manager for Windows that opens almost instantly, even on a busy machine. 
 - **Details**: every process in a flat, sortable list; set priority and processor affinity
 - **Services**: view, start, stop and restart
 - Search by name, PID or service
+- See the chain of programs that started a process, from its right-click menu
 - End a process or its whole tree; processes Windows can't run without are refused
 - Create dump files, open file locations and properties, search online, run a new task
 - Choice of update speed, always on top, hide when minimized
