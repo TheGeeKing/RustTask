@@ -11,7 +11,7 @@ mod workers;
 use app::*;
 use perf::Subject;
 use rusttask::{
-    autostart::Autostart,
+    autostart::{Autostart, is_temporary},
     control::*,
     settings::{Setting, own_name},
     sys::*,
@@ -1225,6 +1225,23 @@ fn toggle_autostart(c: Controls) {
     }
 }
 
+/// Turns on "Start with Windows" the first time RustTask runs from a place where it can stay.
+/// Whatever the user chooses later stays.
+fn autostart_by_default() {
+    // The entry belongs to the installed copy, so a debug build only touches it when asked to.
+    if cfg!(debug_assertions) || Setting::AutostartDecided.load().is_some() {
+        return;
+    }
+    if std::env::current_exe().is_ok_and(|exe| is_temporary(&exe)) {
+        return;
+    }
+    Setting::AutostartDecided.save(1);
+    let entry = Autostart::default();
+    if !entry.is_known() && entry.set(true).is_ok() {
+        show_notice("RustTask now starts with Windows. Turn that off under Options.".into());
+    }
+}
+
 fn takes_keys() -> bool {
     Setting::TaskManagerKeys.load() != Some(0)
 }
@@ -1927,6 +1944,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             tray(window, true);
             if !mock::is_on() {
                 apply_keys(window);
+                autostart_by_default();
             }
         }
         WM_REVEAL => show_window(c),

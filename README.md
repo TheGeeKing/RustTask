@@ -52,7 +52,7 @@ A task manager for Windows that opens almost instantly, even on a busy machine. 
 - Create dump files, open file locations and properties, search online, run a new task
 - Choice of update speed, always on top, hide when minimized
 - Opens with Ctrl+Shift+Esc in place of Task Manager
-- Global hotkey, tray icon and an optional "Start with Windows"
+- Starts with Windows, in the tray
 - Follows the Windows light or dark setting
 - Updates itself from signed releases
 
@@ -102,7 +102,7 @@ Add `-Tab Processes -Theme dark` to retake just that one. To click through the m
 
 Closing the window keeps RustTask in the tray. Right-click its icon to exit.
 
-RustTask takes Ctrl+Shift+Esc while it runs. Options > Open with Ctrl+Shift+Esc turns that off.
+RustTask takes Ctrl+Shift+Esc while it runs, and adds itself to the programs that start with Windows the first time you open it, unless it is in the temporary folder. Both can be turned off under Options.
 
 ## Limits
 

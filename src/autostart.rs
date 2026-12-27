@@ -1,6 +1,6 @@
 //! The per-user "Start with Windows" entry.
 use crate::sys::wide;
-use std::{io, ptr};
+use std::{io, path::Path, ptr};
 use windows_sys::Win32::{Foundation::*, System::Registry::*};
 
 const VALUE: &str = "RustTask";
@@ -37,6 +37,12 @@ impl Autostart<'_> {
             && !disabled
     }
 
+    /// Whether there is any trace of an entry: for another copy, or one switched off in Task Manager.
+    pub fn is_known(&self) -> bool {
+        let has = |key, kind| read(HKEY_CURRENT_USER, key, VALUE, kind).is_some();
+        has(self.run_key, RRF_RT_REG_SZ) || has(self.approved_key, RRF_RT_REG_BINARY)
+    }
+
     /// Adds or removes the entry.
     ///
     /// # Errors
@@ -60,6 +66,16 @@ impl Autostart<'_> {
         // Clears an earlier "disabled" mark, which would otherwise win.
         remove(self.approved_key)
     }
+}
+
+/// Whether a program sits in the temporary folder, where browsers put what is opened without saving.
+/// It won't last there, so it shouldn't start with Windows unasked.
+pub fn is_temporary(exe: &Path) -> bool {
+    // Resolves short names and casing, which differ between the two.
+    let (Ok(exe), Ok(temp)) = (exe.canonicalize(), std::env::temp_dir().canonicalize()) else {
+        return false;
+    };
+    exe.starts_with(temp)
 }
 
 fn command() -> io::Result<Vec<u16>> {
@@ -118,16 +134,29 @@ mod tests {
     }
 
     #[test]
+    fn knows_a_program_that_will_not_last() {
+        let folder =
+            std::env::temp_dir().join(format!("rusttask-temporary-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let exe = folder.join("rusttask.exe");
+        std::fs::write(&exe, "").expect("file");
+        let found = is_temporary(&exe);
+        std::fs::remove_dir_all(&folder).expect("clean up");
+        assert!(found);
+        assert!(!is_temporary(Path::new("C:\\Windows\\explorer.exe")));
+    }
+
+    #[test]
     fn toggles_and_respects_task_managers_switch() {
         let _cleanup = Cleanup;
         let a = Autostart {
             run_key: "Software\\RustTaskTest\\Run",
             approved_key: "Software\\RustTaskTest\\Approved",
         };
-        assert!(!a.is_on());
+        assert!(!a.is_on() && !a.is_known());
         a.set(false).expect("turning off twice is fine");
         a.set(true).expect("on");
-        assert!(a.is_on());
+        assert!(a.is_on() && a.is_known());
 
         let disabled = [3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         // SAFETY: NUL-terminated names and a buffer of the size given.
@@ -142,7 +171,9 @@ mod tests {
             )
         };
         check(status).expect("mark disabled");
-        assert!(!a.is_on());
+        assert!(!a.is_on() && a.is_known());
+        remove(a.run_key).expect("only the mark is left");
+        assert!(a.is_known());
         a.set(true).expect("on again");
         assert!(a.is_on());
         a.set(false).expect("off");
