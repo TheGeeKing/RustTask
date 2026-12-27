@@ -5,6 +5,7 @@
 )]
 use crate::{
     pdh::{Counter, Query},
+    power::Battery,
     sys::{NtQuerySystemInformation, from_wide, from_wide_ptr, wide},
 };
 use std::{
@@ -200,6 +201,8 @@ pub struct Disk {
     pub bus: &'static str,
     pub size: u64,
     pub system: bool,
+    /// What it draws at rest and at most, when it says.
+    pub watts: Option<[f32; 2]>,
     /// Percent of the time it was busy.
     pub active: f32,
     /// Bytes per second.
@@ -239,6 +242,9 @@ pub struct Reading {
     pub disks: Vec<Disk>,
     pub nets: Vec<Net>,
     pub lists: Option<MemoryLists>,
+    /// What the processor draws, on PCs that have a meter for it.
+    pub cpu_watts: Option<f32>,
+    pub battery: Battery,
 }
 
 struct Counters {
@@ -248,6 +254,8 @@ struct Counters {
     modified: Option<Counter>,
     standby: [Option<Counter>; 3],
     free: Option<Counter>,
+    /// Only Windows 11 has it, and only on some PCs.
+    meters: Option<Counter>,
 }
 
 impl Counters {
@@ -258,6 +266,7 @@ impl Counters {
         let standby = ["Core", "Normal Priority", "Reserve"]
             .map(|kind| query.add(&format!("\\Memory\\Standby Cache {kind} Bytes")));
         let free = query.add("\\Memory\\Free & Zero Page List Bytes");
+        let meters = query.add("\\Energy Meter(*)\\Power");
         query.collect();
         Some(Self {
             query,
@@ -265,7 +274,12 @@ impl Counters {
             modified,
             standby,
             free,
+            meters,
         })
+    }
+
+    fn cpu_watts(&mut self) -> Option<f32> {
+        package_watts(&self.query.instances(self.meters?)?)
     }
 
     fn lists(&self) -> Option<MemoryLists> {
@@ -276,6 +290,14 @@ impl Counters {
             free: read(self.free)?,
         })
     }
+}
+
+/// Adds up the processors among the meters, which count milliwatts and are named like
+/// `RAPL_Package0_PKG`. The others measure parts of these.
+fn package_watts(meters: &[(String, f64)]) -> Option<f32> {
+    let packages = meters.iter().filter(|(name, _)| name.ends_with("_PKG"));
+    let watts = packages.map(|m| m.1).sum::<f64>() / 1000.0;
+    (watts > 0.0).then_some(watts as f32)
 }
 
 /// The part of a disk that stays the same, and its last counters.
@@ -343,6 +365,7 @@ impl HardwareMonitor {
             cores: self.sample_cores(),
             disks: self.sample_disks(),
             nets: self.sample_nets(secs),
+            battery: Battery::read(),
             ..Reading::default()
         };
         if let Some(c) = &mut self.counters
@@ -353,6 +376,7 @@ impl HardwareMonitor {
                 .filter(|p| *p > 0.0)
                 .map(|p| (p / 100.0) as f32 * self.base_mhz as f32);
             reading.lists = c.lists();
+            reading.cpu_watts = c.cpu_watts();
         }
         reading
     }
@@ -604,7 +628,70 @@ fn describe_disk(device: &Device, number: u32) -> Disk {
     .map(|p| !p.IncursSeekPenalty);
     disk.size = control::<DISK_GEOMETRY_EX>(device, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[])
         .map_or(0, |g| g.DiskSize as u64);
+    if disk.bus == "NVMe" {
+        disk.watts = identify_nvme(device).and_then(|data| nvme_watts(&data));
+    }
     disk
+}
+
+/// What an NVMe disk says about itself: its "Identify Controller" data.
+fn identify_nvme(device: &Device) -> Option<Vec<u8>> {
+    const LENGTH: usize = 4096;
+    /// STORAGE_PROTOCOL_DATA_DESCRIPTOR and the data behind it.
+    #[repr(C, align(8))]
+    struct Answer {
+        head: [u8; 48],
+        data: [u8; LENGTH],
+    }
+    impl Default for Answer {
+        fn default() -> Self {
+            Self {
+                head: [0; 48],
+                data: [0; LENGTH],
+            }
+        }
+    }
+    /// Asks for the controller rather than for one of its namespaces.
+    const CONTROLLER: u32 = 1;
+    /// STORAGE_PROTOCOL_SPECIFIC_DATA, which the offset counts from.
+    const SPECIFIC: u32 = 40;
+    let mut query = [0; 12];
+    query[..8].copy_from_slice(&[
+        StorageAdapterProtocolSpecificProperty as u32,
+        PropertyStandardQuery as u32,
+        ProtocolTypeNvme as u32,
+        NVMeDataTypeIdentify as u32,
+        CONTROLLER,
+        0,
+        SPECIFIC,
+        LENGTH as u32,
+    ]);
+    control::<Answer>(device, IOCTL_STORAGE_QUERY_PROPERTY, &query).map(|a| a.data.to_vec())
+}
+
+/// Watts at rest and at most, from the power states a disk lists.
+fn nvme_watts(identify: &[u8]) -> Option<[f32; 2]> {
+    /// The deepest sleep is rare on a PC in use, and the parts around the controller stay on.
+    const LEAST: f32 = 0.3;
+    let count = usize::from(*identify.get(263)?) + 1;
+    let states = identify
+        .get(2048..)?
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .take(count.min(32));
+    let (mut idle, mut most) = (0f32, 0f32);
+    for s in states {
+        // Bit 0: the unit is 0.1 mW instead of 10 mW. Bit 1: it can't work in this state.
+        let unit = if s[3] & 1 == 1 { 0.0001 } else { 0.01 };
+        let watts = f32::from(u16::from_le_bytes([s[0], s[1]])) * unit;
+        let slot = if s[3] & 2 == 2 { &mut idle } else { &mut most };
+        *slot = slot.max(watts);
+    }
+    // Some firmware leaves this empty or makes it up.
+    (0.5..=30.0)
+        .contains(&most)
+        .then(|| [idle.clamp(LEAST, most), most])
 }
 
 /// The drive letters on each physical disk.
@@ -767,6 +854,34 @@ mod tests {
                 form_factor: "DIMM"
             }
         );
+    }
+
+    #[test]
+    fn nvme_disks_list_their_power() {
+        let mut data = vec![0u8; 4096];
+        assert_eq!(nvme_watts(&data), None, "nothing filled in");
+        assert_eq!(nvme_watts(&[]), None);
+        data[263] = 2;
+        // 6.50 W, then 746.0 mW and 1.8 mW asleep.
+        for (i, (value, flags)) in [(650u16, 0), (7460, 3), (18, 3)].into_iter().enumerate() {
+            let at = 2048 + 32 * i;
+            data[at..at + 2].copy_from_slice(&value.to_le_bytes());
+            data[at + 3] = flags;
+        }
+        let [idle, most] = nvme_watts(&data).expect("listed");
+        assert!((idle - 0.746).abs() < 0.001 && (most - 6.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn processor_meters_add_up() {
+        let meter = |name: &str, milliwatts| (name.to_string(), milliwatts);
+        let meters = [
+            meter("RAPL_Package0_PKG", 30_000.0),
+            meter("RAPL_Package0_PP0", 20_000.0),
+            meter("RAPL_Package1_PKG", 12_500.0),
+        ];
+        assert_eq!(package_watts(&meters), Some(42.5));
+        assert_eq!(package_watts(&meters[1..2]), None);
     }
 
     #[test]

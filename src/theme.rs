@@ -150,6 +150,7 @@ impl Theme {
             Subject::Memory => pick(rgb(190, 105, 215), rgb(139, 18, 174)),
             Subject::Disk(_) => pick(rgb(112, 190, 84), rgb(66, 140, 20)),
             Subject::Net(_) => pick(rgb(214, 140, 70), rgb(167, 79, 1)),
+            Subject::Power => pick(rgb(222, 184, 60), rgb(150, 112, 0)),
         }
     }
 

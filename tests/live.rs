@@ -121,6 +121,13 @@ fn reads_services_and_gpu() {
         );
         println!("{:#?}", rusttask::gpu::adapters());
         assert!((0.0..=100.0).contains(&load.total));
+        // Some drivers only count energy, so watts take a second reading.
+        sleep(Duration::from_millis(1000));
+        let load = g.sample().expect("sample");
+        for (luid, a) in &load.adapters {
+            println!("{luid} draws {:?} W", a.watts);
+            assert!(a.watts.is_none_or(|w| (0.0..2000.0).contains(&w)));
+        }
     }
 }
 

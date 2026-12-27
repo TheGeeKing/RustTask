@@ -326,6 +326,8 @@ fn gpu_load() -> GpuLoad {
         engines: engines.map(|(name, v)| (name.into(), v)).into(),
         dedicated_used: 2 * GB + 300 * MB,
         shared_used: 210 * MB,
+        watts: Some(64.0),
+        built_in: false,
     };
     GpuLoad {
         total,
@@ -340,6 +342,7 @@ fn gpu_load() -> GpuLoad {
             })
             .collect(),
         adapters: HashMap::from([(LUID.into(), adapter)]),
+        settling: false,
     }
 }
 
@@ -376,6 +379,7 @@ fn reading(cpu: f32) -> Reading {
                 bus: "NVMe",
                 size: 931 * GB,
                 system: true,
+                watts: Some([0.5, 7.5]),
                 active: 18.0,
                 read: 9.4e6,
                 written: 17.2e6,
@@ -411,6 +415,7 @@ fn reading(cpu: f32) -> Reading {
             standby: 11 * GB,
             free: 6 * GB,
         }),
+        ..Reading::default()
     }
 }
 
@@ -432,6 +437,7 @@ fn fill_history(a: &mut App) {
     let mut all = vec![
         (Series::Cpu, a.cpu, 0.2, 0.08),
         (Series::Memory, a.memory_percent(), 0.88, 0.002),
+        (Series::Power, a.power().total, 0.6, 0.05),
         (Series::Sent(NET), r.nets[0].sent as f32, 0.5, 0.2),
         (Series::Received(NET), r.nets[0].received as f32, 0.3, 0.15),
     ];
@@ -485,6 +491,7 @@ pub fn app(hotkey: &'static str, visible: bool) -> App {
         name: "Example Graphics 12GB".into(),
         dedicated: 12 * GB,
         shared: TOTAL_MEMORY / 2,
+        bus: Some(1),
     }]);
     *lock(&shared.machine) = Some(machine());
     *lock(&shared.hardware) = Some(reading(cpu));
@@ -587,6 +594,7 @@ mod tests {
             [
                 "CPU",
                 "Memory",
+                "Power",
                 "Disk 0 (C:)",
                 "Disk 1 (D:)",
                 "Ethernet",

@@ -8,6 +8,7 @@ pub mod gpu;
 pub mod hardware;
 pub mod model;
 mod pdh;
+pub mod power;
 pub mod settings;
 pub mod startup;
 pub mod sys;

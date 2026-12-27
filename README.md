@@ -41,6 +41,7 @@ A task manager for Windows that opens almost instantly, even on a busy machine. 
 
 - **Processes**: apps, background and Windows processes in trees, with status and group totals for CPU, memory, I/O and GPU
 - **Performance**: 60-second graphs for CPU (whole or per logical processor), memory, and every disk, network connection and GPU
+- **Power**: about how much the PC draws, on its own page of the Performance tab
 - **Startup**: enable or disable the programs that start at sign-in
 - **Users**: what each signed-in user takes up; disconnect or sign off
 - **Details**: every process in a flat, sortable list; set priority and processor affinity
@@ -102,6 +103,7 @@ Closing the window keeps RustTask in the tray. Right-click its icon to exit.
 
 - Most services, elevated processes and all-user startup entries need RustTask to run as administrator.
 - I/O counts everything a process reads and writes, not only disk.
+- Power is approximate. Graphics cards report theirs through their driver; some, such as Intel's, count only the chip and not the rest of the card. The processor, with any graphics inside it, is measured only where Windows 11 has an energy meter for it; otherwise it is estimated from its name, load and clock speed. Disks count by how busy they are, and the remaining parts with typical figures. A laptop running on battery shows what the battery measures instead, if it does. External screens are not included, nor are cards whose driver reports nothing.
 - There is no network column, startup impact or app history: Windows only gives those to administrators.
 - Without administrator rights, the user names of system processes stay empty.
 - Startup entries of Microsoft Store apps are not listed.

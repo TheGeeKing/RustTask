@@ -265,7 +265,9 @@ fn gpu_loop(window: isize, shared: &Shared, rx: &Receiver<Pace>, mut pace: Pace)
         return;
     };
     while let Some(due) = wait(rx, &mut pace) {
-        if due && let Some(load) = monitor.sample() {
+        if !due {
+            monitor.rest();
+        } else if let Some(load) = monitor.sample() {
             *lock(&shared.gpu) = Some(load);
             notify(window, WM_GPU);
         }

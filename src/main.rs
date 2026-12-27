@@ -279,6 +279,7 @@ fn show_window(c: Controls) {
     with_app(|a| {
         a.notice.clear();
         a.visible = true;
+        a.shown_at = std::time::Instant::now();
         a.workers.set_pace(true, a.pace());
     });
     // The hidden app kept sampling, so there is something recent to show right now.
