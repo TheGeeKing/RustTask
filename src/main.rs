@@ -984,7 +984,7 @@ fn open_menu(c: Controls, which: usize) {
             Command(
                 ID_TASK_MANAGER_KEYS,
                 "Open with Ctrl+Shift+Esc",
-                checked(takes_keys()),
+                checked(has_keys()),
             ),
             Line,
             Command(
@@ -1255,11 +1255,25 @@ fn apply_keys(window: HWND) -> bool {
     !wanted || TAKEOVER.with_borrow(Option::is_some)
 }
 
-fn toggle_keys(c: Controls) {
-    Setting::TaskManagerKeys.save(u32::from(!takes_keys()));
-    if !mock::is_on() && !apply_keys(c.window) {
+/// Whether the keys are taken right now, which can fail although the user wants it.
+fn has_keys() -> bool {
+    if mock::is_on() {
+        takes_keys()
+    } else {
+        TAKEOVER.with_borrow(Option::is_some)
+    }
+}
+
+fn take_keys(window: HWND) {
+    if !mock::is_on() && !apply_keys(window) {
         show_notice("Couldn't take over Ctrl+Shift+Esc. Another copy may have it.".into());
     }
+}
+
+/// Tries again if the keys are wanted but not taken.
+fn toggle_keys(c: Controls) {
+    Setting::TaskManagerKeys.save(u32::from(!has_keys()));
+    take_keys(c.window);
 }
 
 /// Heights of the menu bar, that with the tab strip, and the bottom bar, at 96 DPI.
@@ -1943,9 +1957,9 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_READY => {
             tray(window, true);
             if !mock::is_on() {
-                apply_keys(window);
                 autostart_by_default();
             }
+            take_keys(window);
         }
         WM_REVEAL => show_window(c),
         WM_HOTKEY => {

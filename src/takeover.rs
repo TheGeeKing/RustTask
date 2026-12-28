@@ -13,8 +13,13 @@ use windows_sys::Win32::{
 /// Not assigned to anything.
 const STAND_IN: VIRTUAL_KEY = 0xE8;
 const HOTKEY_ID: i32 = 2;
-/// Longer than any pause before a held key repeats, in milliseconds.
-const REPEAT_WITHIN: u32 = 1100;
+/// Longer than any pause before a held key repeats, in milliseconds. Filter Keys allows 2 seconds.
+const REPEAT_WITHIN: u32 = 2500;
+
+thread_local! {
+    /// The window that answers the keys, as the thread of the hook knows it.
+    static WINDOW: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
+}
 
 /// Holds the keys until dropped, which has to happen on the thread that started it.
 pub struct Takeover {
@@ -33,10 +38,14 @@ impl Takeover {
         }
         let mut this = Self { window, hook: None };
         let (tell, told) = mpsc::channel();
+        let answers = window as isize;
         // A thread of its own: Windows skips hooks that are slow to answer.
         let thread = thread::Builder::new()
             .name("keys".into())
-            .spawn(move || listen(&tell))
+            .spawn(move || {
+                WINDOW.set(answers as HWND);
+                listen(&tell);
+            })
             .ok()?;
         this.hook = Some((told.recv().ok()?, thread));
         Some(this)
@@ -88,11 +97,14 @@ unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if key.vkCode == u32::from(VK_ESCAPE) {
             let down = matches!(w as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let (held, answer) = on_escape(HELD.get(), down, key.time, only_ctrl_and_shift());
-            HELD.set(held);
-            if answer == Answer::Open {
-                press_stand_in();
-            }
-            if answer != Answer::Pass {
+            // Task Manager has to stay within reach when RustTask can't answer.
+            let ours = match answer {
+                Answer::Pass => false,
+                Answer::Swallow => true,
+                Answer::Open => is_answering() && press_stand_in(),
+            };
+            HELD.set(held.filter(|_| ours));
+            if ours {
                 return 1;
             }
         }
@@ -129,7 +141,15 @@ fn only_ctrl_and_shift() -> bool {
     down(VK_CONTROL) && down(VK_SHIFT) && !down(VK_MENU) && !down(VK_LWIN) && !down(VK_RWIN)
 }
 
-fn press_stand_in() {
+/// Windows takes about 5 seconds to notice that a window is stuck.
+fn is_answering() -> bool {
+    // SAFETY: only takes a handle, and doesn't wait for the window.
+    unsafe { IsHungAppWindow(WINDOW.get()) == 0 }
+}
+
+/// Has to run inside the hook, while Ctrl and Shift are sure to be down. Returns false if Windows
+/// refuses.
+fn press_stand_in() -> bool {
     let key = |flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -142,7 +162,7 @@ fn press_stand_in() {
     };
     let keys = [key(0), key(KEYEVENTF_KEYUP)];
     // SAFETY: complete structs of the count and size given.
-    unsafe { SendInput(2, keys.as_ptr(), size_of::<INPUT>() as i32) };
+    unsafe { SendInput(2, keys.as_ptr(), size_of::<INPUT>() as i32) > 0 }
 }
 
 #[cfg(test)]
@@ -153,10 +173,10 @@ mod tests {
     fn opens_once_however_long_the_keys_are_held() {
         assert_eq!(on_escape(None, true, 100, true), (Some(100), Answer::Open));
         // The first repeat takes longest. Letting go of Ctrl first changes nothing.
-        let (held, answer) = on_escape(Some(100), true, 1100, true);
-        assert_eq!((held, answer), (Some(1100), Answer::Swallow));
-        let (held, answer) = on_escape(held, true, 1130, false);
-        assert_eq!((held, answer), (Some(1130), Answer::Swallow));
+        let (held, answer) = on_escape(Some(100), true, 2100, true);
+        assert_eq!((held, answer), (Some(2100), Answer::Swallow));
+        let (held, answer) = on_escape(held, true, 2130, false);
+        assert_eq!((held, answer), (Some(2130), Answer::Swallow));
         assert_eq!(on_escape(held, false, 5000, false), (None, Answer::Swallow));
     }
 
