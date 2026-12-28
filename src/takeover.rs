@@ -89,21 +89,24 @@ fn listen(tell: &mpsc::Sender<u32>) {
 
 unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     thread_local! {
-        static HELD: Cell<Option<u32>> = const { Cell::new(None) };
+        static HELD: Cell<Option<Held>> = const { Cell::new(None) };
     }
     if code == HC_ACTION as i32 {
         // SAFETY: the message carries a KBDLLHOOKSTRUCT.
         let key = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
         if key.vkCode == u32::from(VK_ESCAPE) {
             let down = matches!(w as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            let (held, answer) = on_escape(HELD.get(), down, key.time, only_ctrl_and_shift());
+            let (mut held, answer) = on_escape(HELD.get(), down, key.time, only_ctrl_and_shift());
             // Task Manager has to stay within reach when RustTask can't answer.
             let ours = match answer {
                 Answer::Pass => false,
                 Answer::Swallow => true,
                 Answer::Open => is_answering() && press_stand_in(),
             };
-            HELD.set(held.filter(|_| ours));
+            if let Some(held) = held.as_mut().filter(|_| !ours) {
+                (held.ours, held.seen) = (false, true);
+            }
+            HELD.set(held);
             if ours {
                 return 1;
             }
@@ -122,16 +125,42 @@ enum Answer {
     Open,
 }
 
-/// What to do with Esc, and when it was last seen down, if it is held.
-fn on_escape(held: Option<u32>, down: bool, time: u32, combination: bool) -> (Option<u32>, Answer) {
-    // The release can go unseen, such as behind the lock screen, so an old press doesn't count.
-    let repeats = held.is_some_and(|last| time.wrapping_sub(last) < REPEAT_WITHIN);
-    match (down, held) {
-        (true, _) if repeats => (Some(time), Answer::Swallow),
-        (true, _) if combination => (Some(time), Answer::Open),
-        (false, Some(_)) => (None, Answer::Swallow),
-        _ => (None, Answer::Pass),
+/// Esc while it is down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    /// When it was last pressed or repeated.
+    last: u32,
+    /// RustTask has answered this press, so its repeats are swallowed.
+    ours: bool,
+    /// Other programs saw it go down, so they have to see it come up.
+    seen: bool,
+}
+
+/// What to do with Esc, and what is known about it from now on.
+fn on_escape(
+    held: Option<Held>,
+    down: bool,
+    time: u32,
+    combination: bool,
+) -> (Option<Held>, Answer) {
+    if !down {
+        let hide = held.is_some_and(|h| !h.seen);
+        return (None, if hide { Answer::Swallow } else { Answer::Pass });
     }
+    // The release can go unseen, such as behind the lock screen, so an old press doesn't count.
+    let held = held.filter(|h| time.wrapping_sub(h.last) < REPEAT_WITHIN);
+    let ours = held.is_some_and(|h| h.ours);
+    let answer = match (ours, combination) {
+        (true, _) => Answer::Swallow,
+        (false, true) => Answer::Open,
+        (false, false) => Answer::Pass,
+    };
+    let now = Held {
+        last: time,
+        ours: answer != Answer::Pass,
+        seen: answer == Answer::Pass || held.is_some_and(|h| h.seen),
+    };
+    (Some(now), answer)
 }
 
 /// Windows ignores the combination when Alt or a Windows key is down too.
@@ -167,35 +196,59 @@ fn press_stand_in() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Answer::*, *};
+
+    /// Plays key events, each with whether it goes down, when, and whether Ctrl and Shift are down.
+    fn play(events: &[(bool, u32, bool)]) -> Vec<Answer> {
+        let mut held = None;
+        let step = |&(down, time, combination): &(bool, u32, bool)| {
+            let (next, answer) = on_escape(held, down, time, combination);
+            held = next;
+            answer
+        };
+        events.iter().map(step).collect()
+    }
 
     #[test]
     fn opens_once_however_long_the_keys_are_held() {
-        assert_eq!(on_escape(None, true, 100, true), (Some(100), Answer::Open));
         // The first repeat takes longest. Letting go of Ctrl first changes nothing.
-        let (held, answer) = on_escape(Some(100), true, 2100, true);
-        assert_eq!((held, answer), (Some(2100), Answer::Swallow));
-        let (held, answer) = on_escape(held, true, 2130, false);
-        assert_eq!((held, answer), (Some(2130), Answer::Swallow));
-        assert_eq!(on_escape(held, false, 5000, false), (None, Answer::Swallow));
+        let answers = play(&[
+            (true, 100, true),
+            (true, 2100, true),
+            (true, 2130, false),
+            (false, 5000, false),
+        ]);
+        assert_eq!(answers, [Open, Swallow, Swallow, Swallow]);
     }
 
     #[test]
     fn leaves_a_plain_escape_alone() {
-        assert_eq!(on_escape(None, true, 100, false), (None, Answer::Pass));
-        assert_eq!(on_escape(None, false, 150, false), (None, Answer::Pass));
+        let answers = play(&[(true, 100, false), (true, 600, false), (false, 650, false)]);
+        assert_eq!(answers, [Pass, Pass, Pass]);
+        assert_eq!(play(&[(false, 100, true)]), [Pass]);
+    }
+
+    #[test]
+    fn shows_the_release_to_programs_that_saw_the_press() {
+        // Ctrl and Shift go down while Esc is already held.
+        let answers = play(&[
+            (true, 100, false),
+            (true, 600, true),
+            (true, 630, true),
+            (false, 700, true),
+            (true, 900, true),
+            (false, 950, true),
+        ]);
+        assert_eq!(answers, [Pass, Open, Swallow, Pass, Open, Swallow]);
     }
 
     #[test]
     fn recovers_from_a_release_it_never_saw() {
-        let (held, answer) = on_escape(Some(100), true, 9000, true);
-        assert_eq!((held, answer), (Some(9000), Answer::Open));
-        assert_eq!(
-            on_escape(Some(100), true, 9000, false),
-            (None, Answer::Pass)
-        );
+        assert_eq!(play(&[(true, 100, true), (true, 9000, true)]), [Open, Open]);
+        let answers = play(&[(true, 100, true), (true, 9000, false), (false, 9050, false)]);
+        assert_eq!(answers, [Open, Pass, Pass]);
         // The clock starts over after 49 days.
-        let (_, answer) = on_escape(Some(u32::MAX - 10), true, 20, true);
-        assert_eq!(answer, Answer::Swallow);
+        let answers = play(&[(true, u32::MAX - 10, true), (true, 20, true)]);
+        assert_eq!(answers, [Open, Swallow]);
     }
 }
