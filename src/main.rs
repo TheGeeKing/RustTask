@@ -4,13 +4,14 @@ mod app;
 mod mock;
 mod paint;
 mod perf;
+mod takeover;
 mod theme;
 mod workers;
 
 use app::*;
 use perf::Subject;
 use rusttask::{
-    autostart::Autostart,
+    autostart::{Autostart, Upkeep},
     control::*,
     settings::{Setting, own_name},
     sys::*,
@@ -21,6 +22,7 @@ use std::{
     collections::HashMap,
     ptr,
 };
+use takeover::Takeover;
 use theme::Theme;
 use windows_sys::Win32::{
     Foundation::*,
@@ -74,6 +76,7 @@ const ID_SIGN_OFF: usize = 45;
 const ID_RESOURCE_MONITOR: usize = 46;
 const ID_GRAPH_WHOLE: usize = 47;
 const ID_GRAPH_CORES: usize = 48;
+const ID_TASK_MANAGER_KEYS: usize = 54;
 const ID_AUTO_UPDATE: usize = 55;
 const ID_UPDATE: usize = 56;
 const ID_RESTART: usize = 57;
@@ -123,6 +126,7 @@ thread_local! {
     static RESTART: Cell<bool> = const { Cell::new(false) };
     /// Marks this copy as the running one.
     static RUNNING: Cell<HANDLE> = const { Cell::new(ptr::null_mut()) };
+    static TAKEOVER: RefCell<Option<Takeover>> = const { RefCell::new(None) };
 }
 
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -977,6 +981,11 @@ fn open_menu(c: Controls, which: usize) {
                 "Start with Windows",
                 checked(Autostart::default().is_on()),
             ),
+            Command(
+                ID_TASK_MANAGER_KEYS,
+                "Open with Ctrl+Shift+Esc",
+                checked(has_keys()),
+            ),
             Line,
             Command(
                 ID_AUTO_UPDATE,
@@ -1213,7 +1222,71 @@ fn toggle_autostart(c: Controls) {
     if let Err(e) = entry.set(!entry.is_on()) {
         let text = format!("Couldn't change the startup setting: {e}");
         message_box(c.window, &text, MB_ICONWARNING);
+        return;
     }
+    Setting::AutostartDecided.save(1);
+}
+
+/// Turns on "Start with Windows" the first time RustTask runs from a place where it can stay, and
+/// keeps the entry working if the program moves. Whatever the user chooses later stays.
+fn look_after_autostart() {
+    // The entry belongs to the installed copy, so a debug build only touches it when asked to.
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let entry = Autostart::default();
+    let upkeep = entry.upkeep(&exe, Setting::AutostartDecided.load().is_some());
+    if upkeep == Upkeep::Wait {
+        return;
+    }
+    if upkeep != Upkeep::Keep
+        && let Err(e) = entry.set(true)
+    {
+        // Still undecided, so the next start tries again.
+        show_notice(format!("Couldn't make RustTask start with Windows: {e}"));
+        return;
+    }
+    Setting::AutostartDecided.save(1);
+    if upkeep == Upkeep::Add {
+        show_notice("RustTask now starts with Windows. Turn that off under Options.".into());
+    }
+}
+
+fn takes_keys() -> bool {
+    Setting::TaskManagerKeys.load() != Some(0)
+}
+
+/// Takes Ctrl+Shift+Esc or gives it back, as the user chose. Returns false if it isn't to be had.
+fn apply_keys(window: HWND) -> bool {
+    let wanted = takes_keys();
+    // Lets go of the keys first; asking for them twice would fail.
+    TAKEOVER.take();
+    TAKEOVER.set(wanted.then(|| Takeover::start(window)).flatten());
+    !wanted || TAKEOVER.with_borrow(Option::is_some)
+}
+
+/// Whether the keys are taken right now, which can fail although the user wants it.
+fn has_keys() -> bool {
+    if mock::is_on() {
+        takes_keys()
+    } else {
+        TAKEOVER.with_borrow(Option::is_some)
+    }
+}
+
+fn take_keys(window: HWND) {
+    if !mock::is_on() && !apply_keys(window) {
+        show_notice("Couldn't take over Ctrl+Shift+Esc. Another copy may have it.".into());
+    }
+}
+
+/// Tries again if the keys are wanted but not taken.
+fn toggle_keys(c: Controls) {
+    Setting::TaskManagerKeys.save(u32::from(!has_keys()));
+    take_keys(c.window);
 }
 
 /// Heights of the menu bar, that with the tab strip, and the bottom bar, at 96 DPI.
@@ -1826,6 +1899,7 @@ fn on_command(c: Controls, w: WPARAM) {
         (ID_LOCATE, _) => open_location(c.window),
         (ID_SHOW, _) => show_window(c),
         (ID_AUTOSTART, _) => toggle_autostart(c),
+        (ID_TASK_MANAGER_KEYS, _) => toggle_keys(c),
         (ID_AUTO_UPDATE, _) => Setting::AutoUpdate.save(u32::from(!updates_itself())),
         (ID_UPDATE, _) => {
             show_notice("Checking for updates…".into());
@@ -1893,7 +1967,13 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             }
             return 1;
         }
-        WM_READY => tray(window, true),
+        WM_READY => {
+            tray(window, true);
+            if !mock::is_on() {
+                look_after_autostart();
+            }
+            take_keys(window);
+        }
         WM_REVEAL => show_window(c),
         WM_HOTKEY => {
             // SAFETY: reads window state only.
@@ -2002,6 +2082,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_CLOSE => hide_window(c),
         WM_DESTROY => {
             tray(window, false);
+            TAKEOVER.take();
             // SAFETY: ends this thread's message loop.
             unsafe { PostQuitMessage(0) };
         }

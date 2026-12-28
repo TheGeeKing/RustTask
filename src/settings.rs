@@ -26,6 +26,10 @@ pub enum Setting {
     CoreGraphs,
     /// On unless the user turned it off.
     AutoUpdate,
+    /// Open with Ctrl+Shift+Esc in place of Task Manager. On unless the user turned it off.
+    TaskManagerKeys,
+    /// Whether "Start with Windows" has had its first value, so that turning it off lasts.
+    AutostartDecided,
 }
 
 impl Setting {
@@ -37,6 +41,8 @@ impl Setting {
             Self::GroupByType => "GroupByType",
             Self::CoreGraphs => "CoreGraphs",
             Self::AutoUpdate => "AutoUpdate",
+            Self::TaskManagerKeys => "TaskManagerKeys",
+            Self::AutostartDecided => "AutostartDecided",
         }
     }
 
