@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/TheGeeKing/RustTask/compare/v1.2.0...v1.3.0) (2026-12-28)
+
+
+### Features
+
+* open with Ctrl+Shift+Esc and start with Windows by default ([#9](https://github.com/TheGeeKing/RustTask/issues/9)) ([5fa899f](https://github.com/TheGeeKing/RustTask/commit/5fa899fef2268ace62d753e6685794259e605f91))
+
 ## [1.2.0](https://github.com/TheGeeKing/RustTask/compare/v1.1.0...v1.2.0) (2026-12-27)
 
 
