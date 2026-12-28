@@ -102,7 +102,7 @@ Add `-Tab Processes -Theme dark` to retake just that one. To click through the m
 
 Closing the window keeps RustTask in the tray. Right-click its icon to exit.
 
-RustTask takes Ctrl+Shift+Esc while it runs, and adds itself to the programs that start with Windows the first time you open it, unless it is in the temporary folder. Both can be turned off under Options.
+RustTask takes Ctrl+Shift+Esc while it runs, and adds itself to the programs that start with Windows the first time you open it, unless it is in the temporary folder. Both can be turned off under Options. If you move the program, start it once from its new place, and Windows will start it from there.
 
 ## Limits
 

@@ -11,7 +11,7 @@ mod workers;
 use app::*;
 use perf::Subject;
 use rusttask::{
-    autostart::{Autostart, is_temporary},
+    autostart::{Autostart, Upkeep},
     control::*,
     settings::{Setting, own_name},
     sys::*,
@@ -1222,22 +1222,35 @@ fn toggle_autostart(c: Controls) {
     if let Err(e) = entry.set(!entry.is_on()) {
         let text = format!("Couldn't change the startup setting: {e}");
         message_box(c.window, &text, MB_ICONWARNING);
-    }
-}
-
-/// Turns on "Start with Windows" the first time RustTask runs from a place where it can stay.
-/// Whatever the user chooses later stays.
-fn autostart_by_default() {
-    // The entry belongs to the installed copy, so a debug build only touches it when asked to.
-    if cfg!(debug_assertions) || Setting::AutostartDecided.load().is_some() {
-        return;
-    }
-    if std::env::current_exe().is_ok_and(|exe| is_temporary(&exe)) {
         return;
     }
     Setting::AutostartDecided.save(1);
+}
+
+/// Turns on "Start with Windows" the first time RustTask runs from a place where it can stay, and
+/// keeps the entry working if the program moves. Whatever the user chooses later stays.
+fn look_after_autostart() {
+    // The entry belongs to the installed copy, so a debug build only touches it when asked to.
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
     let entry = Autostart::default();
-    if !entry.is_known() && entry.set(true).is_ok() {
+    let upkeep = entry.upkeep(&exe, Setting::AutostartDecided.load().is_some());
+    if upkeep == Upkeep::Wait {
+        return;
+    }
+    if upkeep != Upkeep::Keep
+        && let Err(e) = entry.set(true)
+    {
+        // Still undecided, so the next start tries again.
+        show_notice(format!("Couldn't make RustTask start with Windows: {e}"));
+        return;
+    }
+    Setting::AutostartDecided.save(1);
+    if upkeep == Upkeep::Add {
         show_notice("RustTask now starts with Windows. Turn that off under Options.".into());
     }
 }
@@ -1957,7 +1970,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_READY => {
             tray(window, true);
             if !mock::is_on() {
-                autostart_by_default();
+                look_after_autostart();
             }
             take_keys(window);
         }
